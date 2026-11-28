@@ -3,14 +3,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError};
+use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError, RollbackSnapshot, RollbackStore};
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, TableData, TableError, TableProvider, TableQuery, TableSchema, apply_query,
 };
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use winctl2rust_core::{WinctlError, WinctlResult, dry_run_preview, validate_r4_compliance};
+use winctl2rust_core::{
+    WinctlError, WinctlResult, dry_run_preview, record_and_attach_rollback_snapshot, validate_r4_compliance,
+};
 
 use crate::backend::{ClipHistEntry, DesktopBackend, validate_safe_path};
 use crate::clipboard::{format_clipboard_preview, sha256_hex};
@@ -220,6 +222,9 @@ impl ClipboardArchive {
     }
 
     pub fn get_entry(&self, entry_id: u64) -> WinctlResult<Option<ClipHistEntry>> {
+        let entry_id_i64 = i64::try_from(entry_id).map_err(|_| {
+            WinctlError::InvalidInput(format!("clipboard history entry_id {entry_id} exceeds i64::MAX"))
+        })?;
         let mut stmt = self
             .conn
             .prepare(
@@ -229,7 +234,7 @@ impl ClipboardArchive {
             )
             .map_err(|e| WinctlError::Io(std::io::Error::other(format!("sqlite prepare: {e}"))))?;
         let mut rows = stmt
-            .query(params![entry_id as i64])
+            .query(params![entry_id_i64])
             .map_err(|e| WinctlError::Io(std::io::Error::other(format!("sqlite query: {e}"))))?;
         if let Some(row) = rows
             .next()
@@ -281,11 +286,14 @@ impl ClipboardArchive {
     }
 
     pub fn delete_entry(&self, entry_id: u64) -> WinctlResult<bool> {
+        let entry_id_i64 = i64::try_from(entry_id).map_err(|_| {
+            WinctlError::InvalidInput(format!("clipboard history entry_id {entry_id} exceeds i64::MAX"))
+        })?;
         let affected = self
             .conn
             .execute(
                 "DELETE FROM clipboard_entries WHERE entry_id = ?1",
-                params![entry_id as i64],
+                params![entry_id_i64],
             )
             .map_err(|e| WinctlError::Io(std::io::Error::other(format!("sqlite delete: {e}"))))?;
         Ok(affected > 0)
@@ -553,16 +561,31 @@ struct ClipHistControlInput {
     timeout_ms: Option<u32>,
 }
 
+enum ParsedClipHistOp {
+    CaptureCurrent { wait_for_update: bool, timeout_ms: u32 },
+    Restore { entry_id: u64 },
+    Delete { entry_id: u64 },
+    Clear,
+    ExportJson { path: String },
+    ImportJson { path: String },
+}
+
 pub struct ClipHistControlAction {
     backend: Arc<dyn DesktopBackend>,
     archive_path_override: Option<PathBuf>,
+    rollback_store: Arc<RollbackStore>,
 }
 
 impl ClipHistControlAction {
     pub fn new(backend: Arc<dyn DesktopBackend>) -> Self {
+        Self::with_rollback_store(backend, Arc::new(RollbackStore::in_memory()))
+    }
+
+    pub fn with_rollback_store(backend: Arc<dyn DesktopBackend>, rollback_store: Arc<RollbackStore>) -> Self {
         Self {
             backend,
             archive_path_override: None,
+            rollback_store,
         }
     }
 
@@ -570,7 +593,12 @@ impl ClipHistControlAction {
         Self {
             backend,
             archive_path_override: Some(path),
+            rollback_store: Arc::new(RollbackStore::in_memory()),
         }
+    }
+
+    pub fn rollback_store(&self) -> &Arc<RollbackStore> {
+        &self.rollback_store
     }
 
     fn resolved_db_path(&self, req_db_path: Option<&str>) -> PathBuf {
@@ -638,27 +666,42 @@ impl ActionCommand for ClipHistControlAction {
         };
 
         let op_norm = input.operation.trim().to_ascii_lowercase();
-        match op_norm.as_str() {
-            "capture_current" | "clear" => {}
-            "restore" | "delete" => {
-                let id = input.entry_id.filter(|&v| v > 0).ok_or_else(|| {
-                    McpToolError::InvalidParams(format!("operation '{op_norm}' requires positive 'entry_id'"))
+        let parsed_op = match op_norm.as_str() {
+            "capture_current" => ParsedClipHistOp::CaptureCurrent {
+                wait_for_update: input.wait_for_update.unwrap_or(false),
+                timeout_ms: input.timeout_ms.unwrap_or(2000),
+            },
+            "clear" => ParsedClipHistOp::Clear,
+            "restore" => {
+                let entry_id = input.entry_id.filter(|&v| v > 0).ok_or_else(|| {
+                    McpToolError::InvalidParams("operation 'restore' requires positive 'entry_id'".to_string())
                 })?;
-                let _ = id;
+                ParsedClipHistOp::Restore { entry_id }
             }
-            "export_json" | "import_json" => {
-                if validated_path.is_none() {
-                    return Err(McpToolError::InvalidParams(format!(
-                        "operation '{op_norm}' requires 'path'"
-                    )));
-                }
+            "delete" => {
+                let entry_id = input.entry_id.filter(|&v| v > 0).ok_or_else(|| {
+                    McpToolError::InvalidParams("operation 'delete' requires positive 'entry_id'".to_string())
+                })?;
+                ParsedClipHistOp::Delete { entry_id }
+            }
+            "export_json" => {
+                let path = validated_path.clone().ok_or_else(|| {
+                    McpToolError::InvalidParams("operation 'export_json' requires 'path'".to_string())
+                })?;
+                ParsedClipHistOp::ExportJson { path }
+            }
+            "import_json" => {
+                let path = validated_path.clone().ok_or_else(|| {
+                    McpToolError::InvalidParams("operation 'import_json' requires 'path'".to_string())
+                })?;
+                ParsedClipHistOp::ImportJson { path }
             }
             other => {
                 return Err(McpToolError::InvalidParams(format!(
                     "unsupported desktop_clip_hist_control operation '{other}'"
                 )));
             }
-        }
+        };
 
         let db_path = self.resolved_db_path(validated_db_path.as_deref());
         if dry_run {
@@ -675,13 +718,16 @@ impl ActionCommand for ClipHistControlAction {
         }
 
         let archive = ClipboardArchive::open(&db_path).map_err(McpToolError::from)?;
-        match op_norm.as_str() {
-            "capture_current" => {
-                let captured = if input.wait_for_update.unwrap_or(false) {
-                    let timeout = input.timeout_ms.unwrap_or(2000);
+        match parsed_op {
+            ParsedClipHistOp::CaptureCurrent {
+                wait_for_update,
+                timeout_ms,
+            } => {
+                let entry_count_before = archive.list_entries().map(|e| e.len()).unwrap_or(0);
+                let captured = if wait_for_update {
                     match self
                         .backend
-                        .monitor_clipboard_update(timeout)
+                        .monitor_clipboard_update(timeout_ms)
                         .map_err(McpToolError::from)?
                     {
                         Some(entry) => vec![entry],
@@ -691,10 +737,12 @@ impl ActionCommand for ClipHistControlAction {
                     self.backend.inspect_clipboard().map_err(McpToolError::from)?
                 };
                 let mut stored = Vec::with_capacity(captured.len());
+                let mut inserted_ids = Vec::with_capacity(captured.len());
                 for item in captured {
                     let row = archive
                         .insert_entry(item.format_id, &item.format_name, &item.raw_bytes, "")
                         .map_err(McpToolError::from)?;
+                    inserted_ids.push(row.entry_id);
                     stored.push(json!({
                         "entry_id": row.entry_id,
                         "format_id": row.format_id,
@@ -703,17 +751,32 @@ impl ActionCommand for ClipHistControlAction {
                         "sha256": row.sha256,
                     }));
                 }
-                Ok(json!({
-                    "dry_run": false,
-                    "applied": true,
-                    "operation": "capture_current",
-                    "db_path": db_path,
-                    "captured_count": stored.len(),
-                    "entries": stored,
-                }))
+                let snapshot = RollbackSnapshot::new(
+                    self.command_id(),
+                    db_path.display().to_string(),
+                    json!({
+                        "operation": "capture_current",
+                        "db_path": db_path,
+                        "entry_count_before": entry_count_before,
+                        "inserted_entry_ids": inserted_ids,
+                    }),
+                    "Delete captured entry_ids via desktop_clip_hist_control(operation='delete') to roll back",
+                    true,
+                );
+                record_and_attach_rollback_snapshot(
+                    &self.rollback_store,
+                    json!({
+                        "dry_run": false,
+                        "applied": true,
+                        "operation": "capture_current",
+                        "db_path": db_path,
+                        "captured_count": stored.len(),
+                        "entries": stored,
+                    }),
+                    snapshot,
+                )
             }
-            "restore" => {
-                let entry_id = input.entry_id.unwrap();
+            ParsedClipHistOp::Restore { entry_id } => {
                 let entry = archive
                     .get_entry(entry_id)
                     .map_err(McpToolError::from)?
@@ -722,74 +785,201 @@ impl ActionCommand for ClipHistControlAction {
                             "clipboard history entry {entry_id} not found"
                         )))
                     })?;
+                let prior_clipboard: Vec<Value> = self
+                    .backend
+                    .inspect_clipboard()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|c| {
+                        json!({
+                            "format_id": c.format_id,
+                            "format_name": c.format_name,
+                            "size_bytes": c.size_bytes,
+                            "sha256": c.sha256,
+                            "text_preview": c.text_preview,
+                        })
+                    })
+                    .collect();
                 let res = self
                     .backend
                     .set_clipboard_payload(entry.format_id, &entry.payload)
                     .map_err(McpToolError::from)?;
-                Ok(json!({
-                    "dry_run": false,
-                    "applied": true,
-                    "operation": "restore",
-                    "entry_id": entry_id,
-                    "result": res,
-                }))
+                let snapshot = RollbackSnapshot::new(
+                    self.command_id(),
+                    format!("entry:{entry_id}"),
+                    json!({
+                        "operation": "restore",
+                        "entry_id": entry_id,
+                        "prior_clipboard_formats": prior_clipboard,
+                    }),
+                    "Restore previous clipboard contents from captured before_state or archive entry",
+                    true,
+                );
+                record_and_attach_rollback_snapshot(
+                    &self.rollback_store,
+                    json!({
+                        "dry_run": false,
+                        "applied": true,
+                        "operation": "restore",
+                        "entry_id": entry_id,
+                        "result": res,
+                    }),
+                    snapshot,
+                )
             }
-            "delete" => {
-                let entry_id = input.entry_id.unwrap();
+            ParsedClipHistOp::Delete { entry_id } => {
+                let prior_entry = archive.get_entry(entry_id).map_err(McpToolError::from)?;
                 let deleted = archive.delete_entry(entry_id).map_err(McpToolError::from)?;
                 if !deleted {
                     return Err(McpToolError::from(WinctlError::InvalidInput(format!(
                         "clipboard history entry {entry_id} not found"
                     ))));
                 }
-                Ok(json!({
-                    "dry_run": false,
-                    "applied": true,
-                    "operation": "delete",
-                    "entry_id": entry_id,
-                    "deleted": true,
-                }))
+                let prior_json = prior_entry.as_ref().map(|e| {
+                    let payload_hex = if e.payload.len() <= 65_536 {
+                        Some(encode_hex_lower(&e.payload))
+                    } else {
+                        None
+                    };
+                    json!({
+                        "entry_id": e.entry_id,
+                        "format_id": e.format_id,
+                        "format_name": e.format_name,
+                        "size_bytes": e.size_bytes,
+                        "sha256": e.sha256,
+                        "text_preview": e.text_preview,
+                        "payload_hex": payload_hex,
+                        "payload_truncated": payload_hex.is_none(),
+                    })
+                });
+                let snapshot = RollbackSnapshot::new(
+                    self.command_id(),
+                    format!("entry:{entry_id}"),
+                    json!({
+                        "operation": "delete",
+                        "db_path": db_path,
+                        "deleted_entry": prior_json,
+                    }),
+                    "Re-import deleted clipboard entry from before_state.deleted_entry via desktop_clip_hist_control(operation='import_json')",
+                    true,
+                );
+                record_and_attach_rollback_snapshot(
+                    &self.rollback_store,
+                    json!({
+                        "dry_run": false,
+                        "applied": true,
+                        "operation": "delete",
+                        "entry_id": entry_id,
+                        "deleted": true,
+                    }),
+                    snapshot,
+                )
             }
-            "clear" => {
+            ParsedClipHistOp::Clear => {
+                let prior_entries: Vec<Value> = archive
+                    .list_entries()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .take(256)
+                    .map(|e| {
+                        json!({
+                            "entry_id": e.entry_id,
+                            "format_id": e.format_id,
+                            "format_name": e.format_name,
+                            "size_bytes": e.size_bytes,
+                            "sha256": e.sha256,
+                            "text_preview": e.text_preview,
+                        })
+                    })
+                    .collect();
                 let removed = archive.clear().map_err(McpToolError::from)?;
-                Ok(json!({
-                    "dry_run": false,
-                    "applied": true,
-                    "operation": "clear",
-                    "removed_count": removed,
-                }))
+                let snapshot = RollbackSnapshot::new(
+                    self.command_id(),
+                    db_path.display().to_string(),
+                    json!({
+                        "operation": "clear",
+                        "db_path": db_path,
+                        "removed_count": removed,
+                        "entries_before_summary": prior_entries,
+                    }),
+                    "Restore cleared archive entries from a prior export_json backup via desktop_clip_hist_control(operation='import_json')",
+                    false,
+                );
+                record_and_attach_rollback_snapshot(
+                    &self.rollback_store,
+                    json!({
+                        "dry_run": false,
+                        "applied": true,
+                        "operation": "clear",
+                        "removed_count": removed,
+                    }),
+                    snapshot,
+                )
             }
-            "export_json" => {
-                let path_str = validated_path.as_deref().unwrap();
+            ParsedClipHistOp::ExportJson { path: path_str } => {
+                let existed_before = Path::new(&path_str).exists();
+                let prior_len = fs::metadata(Path::new(&path_str)).ok().map(|m| m.len());
                 let json_archive = archive.export_json().map_err(McpToolError::from)?;
                 let body = serde_json::to_string_pretty(&json_archive)
                     .map_err(|e| McpToolError::ExecutionFailed(e.to_string()))?;
-                fs::write(Path::new(path_str), body)
+                fs::write(Path::new(&path_str), body)
                     .map_err(|e| McpToolError::ExecutionFailed(format!("failed to write '{path_str}': {e}")))?;
-                Ok(json!({
-                    "dry_run": false,
-                    "applied": true,
-                    "operation": "export_json",
-                    "path": path_str,
-                    "entry_count": json_archive.entries.len(),
-                }))
+                let snapshot = RollbackSnapshot::new(
+                    self.command_id(),
+                    path_str.clone(),
+                    json!({
+                        "operation": "export_json",
+                        "path": path_str,
+                        "existed_before": existed_before,
+                        "prior_size_bytes": prior_len,
+                    }),
+                    format!("Remove exported JSON file '{path_str}' or restore previous file backup"),
+                    !existed_before,
+                );
+                record_and_attach_rollback_snapshot(
+                    &self.rollback_store,
+                    json!({
+                        "dry_run": false,
+                        "applied": true,
+                        "operation": "export_json",
+                        "path": path_str,
+                        "entry_count": json_archive.entries.len(),
+                    }),
+                    snapshot,
+                )
             }
-            "import_json" => {
-                let path_str = validated_path.as_deref().unwrap();
-                let raw = fs::read_to_string(Path::new(path_str))
+            ParsedClipHistOp::ImportJson { path: path_str } => {
+                let entry_count_before = archive.list_entries().map(|e| e.len()).unwrap_or(0);
+                let raw = fs::read_to_string(Path::new(&path_str))
                     .map_err(|e| McpToolError::ExecutionFailed(format!("failed to read '{path_str}': {e}")))?;
                 let parsed: ClipboardJsonArchive = serde_json::from_str(&raw)
                     .map_err(|e| McpToolError::from(WinctlError::ParseError(format!("invalid clipboard JSON: {e}"))))?;
                 let imported = archive.import_json(&parsed).map_err(McpToolError::from)?;
-                Ok(json!({
-                    "dry_run": false,
-                    "applied": true,
-                    "operation": "import_json",
-                    "path": path_str,
-                    "imported_count": imported,
-                }))
+                let snapshot = RollbackSnapshot::new(
+                    self.command_id(),
+                    db_path.display().to_string(),
+                    json!({
+                        "operation": "import_json",
+                        "db_path": db_path,
+                        "source_path": path_str,
+                        "entry_count_before": entry_count_before,
+                        "imported_count": imported,
+                    }),
+                    "Delete newly imported entry IDs from the clipboard archive via desktop_clip_hist_control(operation='delete')",
+                    true,
+                );
+                record_and_attach_rollback_snapshot(
+                    &self.rollback_store,
+                    json!({
+                        "dry_run": false,
+                        "applied": true,
+                        "operation": "import_json",
+                        "path": path_str,
+                        "imported_count": imported,
+                    }),
+                    snapshot,
+                )
             }
-            _ => unreachable!(),
         }
     }
 }

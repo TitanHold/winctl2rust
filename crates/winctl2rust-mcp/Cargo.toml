@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
+publish = false
 repository.workspace = true
 description = "Policy-gated JSON-RPC 2.0 stdio MCP server exposing all 22 winctl2rust tools (40 MCP endpoints)"
 

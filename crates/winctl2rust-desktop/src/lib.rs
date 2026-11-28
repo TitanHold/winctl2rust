@@ -22,7 +22,7 @@ pub mod win32_backend;
 
 use std::sync::Arc;
 
-use guap_mcp::ActionCommand;
+use guap_mcp::{ActionCommand, RollbackStore};
 use guap_table::TableProvider;
 use winctl2rust_core::{ToolBundle, ToolCategory, builtin_suite_catalog};
 
@@ -59,17 +59,46 @@ pub fn providers(backend: Arc<dyn DesktopBackend>) -> Vec<Arc<dyn TableProvider>
 }
 
 pub fn actions(backend: Arc<dyn DesktopBackend>) -> Vec<Arc<dyn ActionCommand>> {
+    actions_with_rollback_store(backend, Arc::new(RollbackStore::in_memory()))
+}
+
+pub fn actions_with_rollback_store(
+    backend: Arc<dyn DesktopBackend>,
+    rollback_store: Arc<RollbackStore>,
+) -> Vec<Arc<dyn ActionCommand>> {
     vec![
-        Arc::new(props::PropsControlAction::new(Arc::clone(&backend))),
-        Arc::new(windows::WindowsControlAction::new(Arc::clone(&backend))),
-        Arc::new(tree::TreeControlAction::new(Arc::clone(&backend))),
-        Arc::new(clipboard::ClipboardControlAction::new(Arc::clone(&backend))),
-        Arc::new(clip_hist::ClipHistControlAction::new(Arc::clone(&backend))),
-        Arc::new(webcam::WebcamCaptureAction::new(backend)),
+        Arc::new(props::PropsControlAction::with_rollback_store(
+            Arc::clone(&backend),
+            Arc::clone(&rollback_store),
+        )),
+        Arc::new(windows::WindowsControlAction::with_rollback_store(
+            Arc::clone(&backend),
+            Arc::clone(&rollback_store),
+        )),
+        Arc::new(tree::TreeControlAction::with_rollback_store(
+            Arc::clone(&backend),
+            Arc::clone(&rollback_store),
+        )),
+        Arc::new(clipboard::ClipboardControlAction::with_rollback_store(
+            Arc::clone(&backend),
+            Arc::clone(&rollback_store),
+        )),
+        Arc::new(clip_hist::ClipHistControlAction::with_rollback_store(
+            Arc::clone(&backend),
+            Arc::clone(&rollback_store),
+        )),
+        Arc::new(webcam::WebcamCaptureAction::with_rollback_store(
+            backend,
+            rollback_store,
+        )),
     ]
 }
 
 pub fn bundle(backend: Arc<dyn DesktopBackend>) -> ToolBundle {
+    bundle_with_rollback_store(backend, Arc::new(RollbackStore::in_memory()))
+}
+
+pub fn bundle_with_rollback_store(backend: Arc<dyn DesktopBackend>, rollback_store: Arc<RollbackStore>) -> ToolBundle {
     let tools = builtin_suite_catalog()
         .iter()
         .filter(|t| t.category == ToolCategory::Desktop)
@@ -77,8 +106,9 @@ pub fn bundle(backend: Arc<dyn DesktopBackend>) -> ToolBundle {
         .collect();
     ToolBundle {
         providers: providers(Arc::clone(&backend)),
-        actions: actions(backend),
+        actions: actions_with_rollback_store(backend, Arc::clone(&rollback_store)),
         tools,
+        rollback_store,
     }
 }
 
@@ -621,11 +651,22 @@ mod tests {
         }
 
         registry.set_policy(PolicyMode::AllowMutating);
+        // Unconfirmed dry_run=false under AllowMutating -> -32003
         for (name, args) in &mutating_calls {
-            let err = registry.dispatch(name, args).unwrap_err();
+            let mut live_unconfirmed = args.clone();
+            live_unconfirmed["dry_run"] = json!(false);
+            let err = registry.dispatch(name, &live_unconfirmed).unwrap_err();
             assert_eq!(err.code, JsonRpcError::POLICY_DENIED);
         }
 
+        // Unconfirmed dry_run=true under AllowMutating -> safe preview with 0 mutations
+        for (name, args) in &mutating_calls {
+            let res = registry.dispatch(name, args).unwrap();
+            assert_eq!(res["dry_run"], json!(true));
+            assert_eq!(res["applied"], json!(false));
+        }
+
+        // Confirmed dry_run=true under AllowMutating -> safe preview with 0 mutations
         for (name, args) in &mutating_calls {
             let mut payload = args.clone();
             payload["confirm_destructive"] = json!(true);
@@ -635,6 +676,7 @@ mod tests {
         }
         assert!(mock.action_log.lock().unwrap().is_empty());
         assert!(!bmp_path.exists());
+        assert!(desktop_bundle.rollback_store.is_empty().unwrap());
 
         // Validation & R4 compliance must fail even during dry_run=true
         let props_action = crate::props::PropsControlAction::new(Arc::clone(&mock) as Arc<dyn DesktopBackend>);
@@ -661,6 +703,10 @@ mod tests {
             .unwrap();
         assert_eq!(res_capture["applied"], json!(true));
         assert_eq!(res_capture["captured_count"], json!(2));
+        assert_eq!(
+            res_capture["rollback_snapshot"]["action"],
+            json!("desktop_clip_hist_control")
+        );
 
         let hist_rows = providers(Arc::clone(&mock) as Arc<dyn DesktopBackend>)[5]
             .query(&TableQuery::default())
@@ -674,6 +720,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(res_exp["entry_count"], json!(2));
+        assert_eq!(
+            res_exp["rollback_snapshot"]["action"],
+            json!("desktop_clip_hist_control")
+        );
         assert!(export_json_path.exists());
 
         let res_cam = registry
@@ -683,6 +733,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(res_cam["applied"], json!(true));
+        assert_eq!(res_cam["rollback_snapshot"]["action"], json!("desktop_webcam_capture"));
+        assert_eq!(res_cam["rollback_snapshot"]["restorable"], json!(true));
+        assert_eq!(desktop_bundle.rollback_store.len().unwrap(), 3);
         assert!(bmp_path.exists());
     }
 

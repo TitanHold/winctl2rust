@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
+publish = false
 description = "Multi-format tabular export, SHA-256/512 Merkle chain-of-custody manifests, and JSONL action audit logging for winctl2rust"
 
 [dependencies]

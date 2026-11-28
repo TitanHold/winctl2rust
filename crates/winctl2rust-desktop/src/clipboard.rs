@@ -1,15 +1,16 @@
 use std::sync::Arc;
 
-use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError};
+use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError, RollbackSnapshot, RollbackStore};
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, TableData, TableError, TableProvider, TableQuery, TableSchema, apply_query,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use winctl2rust_core::{dry_run_preview, validate_r4_compliance};
+use winctl2rust_core::{dry_run_preview, record_and_attach_rollback_snapshot, validate_r4_compliance};
 
 use crate::backend::{ClipboardFormatEntry, DesktopBackend};
+use crate::clip_hist::encode_hex_lower;
 use crate::lnk::decode_cp1252;
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -206,11 +207,23 @@ struct ClipboardControlInput {
 
 pub struct ClipboardControlAction {
     backend: Arc<dyn DesktopBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 
 impl ClipboardControlAction {
     pub fn new(backend: Arc<dyn DesktopBackend>) -> Self {
-        Self { backend }
+        Self::with_rollback_store(backend, Arc::new(RollbackStore::in_memory()))
+    }
+
+    pub fn with_rollback_store(backend: Arc<dyn DesktopBackend>, rollback_store: Arc<RollbackStore>) -> Self {
+        Self {
+            backend,
+            rollback_store,
+        }
+    }
+
+    pub fn rollback_store(&self) -> &Arc<RollbackStore> {
+        &self.rollback_store
     }
 }
 
@@ -281,14 +294,53 @@ impl ActionCommand for ClipboardControlAction {
             ));
         }
 
+        let mut any_truncated = false;
+        let prior_formats: Vec<Value> = self
+            .backend
+            .inspect_clipboard()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|entry| {
+                let payload_hex = if entry.raw_bytes.len() <= 65_536 {
+                    Some(encode_hex_lower(&entry.raw_bytes))
+                } else {
+                    any_truncated = true;
+                    None
+                };
+                json!({
+                    "format_id": entry.format_id,
+                    "format_name": entry.format_name,
+                    "size_bytes": entry.size_bytes,
+                    "sha256": entry.sha256,
+                    "text_preview": entry.text_preview,
+                    "payload_hex": payload_hex,
+                    "payload_truncated": payload_hex.is_none(),
+                })
+            })
+            .collect();
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            "clipboard",
+            json!({
+                "operation": op_norm,
+                "formats_before": prior_formats,
+            }),
+            "Restore prior clipboard payload from captured before_state.formats_before via desktop_clipboard_control or desktop_clip_hist_control",
+            !any_truncated,
+        );
+
         let res = match maybe_text {
             None => self.backend.clear_clipboard().map_err(McpToolError::from)?,
             Some(ref text) => self.backend.set_clipboard_text(text).map_err(McpToolError::from)?,
         };
-        Ok(json!({
-            "dry_run": false,
-            "applied": true,
-            "result": res,
-        }))
+        record_and_attach_rollback_snapshot(
+            &self.rollback_store,
+            json!({
+                "dry_run": false,
+                "applied": true,
+                "result": res,
+            }),
+            snapshot,
+        )
     }
 }

@@ -1,14 +1,14 @@
 use std::sync::Arc;
 
-use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError};
+use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError, RollbackSnapshot, RollbackStore};
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, TableData, TableError, TableProvider, TableQuery, TableSchema, apply_query,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use winctl2rust_core::{WinctlError, dry_run_preview, validate_r4_compliance};
+use winctl2rust_core::{WinctlError, dry_run_preview, record_and_attach_rollback_snapshot, validate_r4_compliance};
 
-use crate::backend::{AudioBackend, AudioEndpointItem, DefaultRole, MuteAction};
+use crate::backend::{AudioBackend, AudioEndpointItem, DefaultRole, MuteAction, resolve_audio_target};
 
 pub fn audio_view_schema() -> TableSchema {
     TableSchema::new(
@@ -133,11 +133,63 @@ struct AudioViewControlRequest {
 
 pub struct AudioViewControlAction {
     backend: Arc<dyn AudioBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 
 impl AudioViewControlAction {
     pub fn new(backend: Arc<dyn AudioBackend>) -> Self {
-        Self { backend }
+        Self::with_rollback_store(backend, Arc::new(RollbackStore::in_memory()))
+    }
+
+    pub fn with_rollback_store(backend: Arc<dyn AudioBackend>, rollback_store: Arc<RollbackStore>) -> Self {
+        Self {
+            backend,
+            rollback_store,
+        }
+    }
+
+    pub fn rollback_store(&self) -> &Arc<RollbackStore> {
+        &self.rollback_store
+    }
+
+    fn capture_before_snapshot(&self, action_norm: &str, target: &str) -> RollbackSnapshot {
+        let items = self.backend.list_audio_items().ok();
+        let prev_item = items
+            .as_deref()
+            .and_then(|list| resolve_audio_target(list, target).ok())
+            .cloned();
+        let prev_defaults: Vec<Value> = items
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .filter(|i| !i.default_roles.is_empty())
+            .map(|i| {
+                json!({
+                    "item_id": i.item_id,
+                    "name": i.name,
+                    "direction": i.direction,
+                    "default_roles": i.default_roles,
+                })
+            })
+            .collect();
+        let target_id = prev_item
+            .as_ref()
+            .map(|i| i.item_id.clone())
+            .unwrap_or_else(|| target.to_string());
+        RollbackSnapshot::new(
+            self.command_id(),
+            target_id.clone(),
+            json!({
+                "action": action_norm,
+                "requested_target": target,
+                "previous_item": prev_item,
+                "previous_default_endpoints": prev_defaults,
+            }),
+            format!(
+                "Restore audio target '{target_id}' from captured before_state.previous_item via audio_view_control"
+            ),
+            true,
+        )
     }
 }
 
@@ -214,11 +266,16 @@ impl ActionCommand for AudioViewControlAction {
                         json!({ "action": "set_volume", "target": req.target, "volume_percent": pct }),
                     ));
                 }
+                let snapshot = self.capture_before_snapshot(&action_norm, &req.target);
                 let snap = self
                     .backend
                     .set_volume_scalar(&req.target, pct / 100.0)
                     .map_err(McpToolError::from)?;
-                Ok(json!({ "dry_run": false, "applied": true, "snapshot": snap }))
+                record_and_attach_rollback_snapshot(
+                    &self.rollback_store,
+                    json!({ "dry_run": false, "applied": true, "snapshot": snap }),
+                    snapshot,
+                )
             }
             "set_channel_volumes" => {
                 let chs = req.channel_volumes.as_ref().ok_or_else(|| {
@@ -236,12 +293,17 @@ impl ActionCommand for AudioViewControlAction {
                         json!({ "action": "set_channel_volumes", "target": req.target, "channel_volumes": chs }),
                     ));
                 }
+                let snapshot = self.capture_before_snapshot(&action_norm, &req.target);
                 let scalars: Vec<f32> = chs.iter().map(|v| v / 100.0).collect();
                 let snap = self
                     .backend
                     .set_channel_volumes(&req.target, &scalars)
                     .map_err(McpToolError::from)?;
-                Ok(json!({ "dry_run": false, "applied": true, "snapshot": snap }))
+                record_and_attach_rollback_snapshot(
+                    &self.rollback_store,
+                    json!({ "dry_run": false, "applied": true, "snapshot": snap }),
+                    snapshot,
+                )
             }
             "set_volume_db" => {
                 let db = req
@@ -259,11 +321,16 @@ impl ActionCommand for AudioViewControlAction {
                         json!({ "action": "set_volume_db", "target": req.target, "volume_db": db }),
                     ));
                 }
+                let snapshot = self.capture_before_snapshot(&action_norm, &req.target);
                 let snap = self
                     .backend
                     .set_volume_db(&req.target, db)
                     .map_err(McpToolError::from)?;
-                Ok(json!({ "dry_run": false, "applied": true, "snapshot": snap }))
+                record_and_attach_rollback_snapshot(
+                    &self.rollback_store,
+                    json!({ "dry_run": false, "applied": true, "snapshot": snap }),
+                    snapshot,
+                )
             }
             "set_mute" => {
                 let mode_str = req.mute_mode.as_deref().unwrap_or("toggle");
@@ -275,8 +342,13 @@ impl ActionCommand for AudioViewControlAction {
                         json!({ "action": "set_mute", "target": req.target, "mute_mode": mode }),
                     ));
                 }
+                let snapshot = self.capture_before_snapshot(&action_norm, &req.target);
                 let snap = self.backend.set_mute(&req.target, mode).map_err(McpToolError::from)?;
-                Ok(json!({ "dry_run": false, "applied": true, "snapshot": snap }))
+                record_and_attach_rollback_snapshot(
+                    &self.rollback_store,
+                    json!({ "dry_run": false, "applied": true, "snapshot": snap }),
+                    snapshot,
+                )
             }
             "set_default" => {
                 let roles = parse_roles_opt(req.roles.as_deref())?;
@@ -287,10 +359,15 @@ impl ActionCommand for AudioViewControlAction {
                         json!({ "action": "set_default", "target": req.target, "roles": roles }),
                     ));
                 }
+                let snapshot = self.capture_before_snapshot(&action_norm, &req.target);
                 self.backend
                     .set_default_endpoint(&req.target, &roles)
                     .map_err(McpToolError::from)?;
-                Ok(json!({ "dry_run": false, "applied": true, "target": req.target, "roles": roles }))
+                record_and_attach_rollback_snapshot(
+                    &self.rollback_store,
+                    json!({ "dry_run": false, "applied": true, "target": req.target, "roles": roles }),
+                    snapshot,
+                )
             }
             "enable" | "disable" => {
                 let enabled = action_norm == "enable";
@@ -301,10 +378,15 @@ impl ActionCommand for AudioViewControlAction {
                         json!({ "action": action_norm, "target": req.target, "enabled": enabled }),
                     ));
                 }
+                let snapshot = self.capture_before_snapshot(&action_norm, &req.target);
                 self.backend
                     .set_endpoint_enabled(&req.target, enabled)
                     .map_err(McpToolError::from)?;
-                Ok(json!({ "dry_run": false, "applied": true, "target": req.target, "enabled": enabled }))
+                record_and_attach_rollback_snapshot(
+                    &self.rollback_store,
+                    json!({ "dry_run": false, "applied": true, "target": req.target, "enabled": enabled }),
+                    snapshot,
+                )
             }
             "set_app_default" => {
                 let app = req
@@ -321,11 +403,14 @@ impl ActionCommand for AudioViewControlAction {
                         json!({ "action": "set_app_default", "target": req.target, "app_target": app, "roles": roles }),
                     ));
                 }
+                let snapshot = self.capture_before_snapshot(&action_norm, &req.target);
                 self.backend
                     .set_app_default_device(app, &req.target, &roles)
                     .map_err(McpToolError::from)?;
-                Ok(
+                record_and_attach_rollback_snapshot(
+                    &self.rollback_store,
                     json!({ "dry_run": false, "applied": true, "target": req.target, "app_target": app, "roles": roles }),
+                    snapshot,
                 )
             }
             other => Err(McpToolError::InvalidParams(format!(

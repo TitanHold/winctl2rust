@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
+publish = false
 repository.workspace = true
 description = "Unified clap 4.6 CLI binary (winctl2rust) for all 22 non-hooking control, audio, display, desktop, export, GUI, and MCP tools"
 

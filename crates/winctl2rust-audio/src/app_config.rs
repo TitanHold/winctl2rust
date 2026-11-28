@@ -1,12 +1,14 @@
 use std::sync::Arc;
 
-use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError};
+use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError, RollbackSnapshot, RollbackStore};
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, TableData, TableError, TableProvider, TableQuery, TableSchema, apply_query,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use winctl2rust_core::{WinctlError, WinctlResult, dry_run_preview, validate_r4_compliance};
+use winctl2rust_core::{
+    WinctlError, WinctlResult, dry_run_preview, record_and_attach_rollback_snapshot, validate_r4_compliance,
+};
 
 use crate::backend::{AppPropertyStorePatch, AudioBackend, RawAppPropertyStoreRecord};
 
@@ -168,6 +170,40 @@ pub fn encode_propvar_r4_array(channels: &[f32]) -> WinctlResult<Vec<u8>> {
     Ok(out)
 }
 
+fn read_u32_le(bytes: &[u8], offset: usize, context: &str) -> WinctlResult<u32> {
+    let end = offset
+        .checked_add(4)
+        .ok_or_else(|| WinctlError::ParseError(format!("{context}: offset overflow")))?;
+    let slice = bytes
+        .get(offset..end)
+        .ok_or_else(|| WinctlError::ParseError(format!("{context}: truncated u32 at offset {offset}")))?;
+    let arr: [u8; 4] = slice
+        .try_into()
+        .map_err(|_| WinctlError::ParseError(format!("{context}: invalid 4-byte slice")))?;
+    Ok(u32::from_le_bytes(arr))
+}
+
+fn read_i32_le(bytes: &[u8], offset: usize, context: &str) -> WinctlResult<i32> {
+    Ok(read_u32_le(bytes, offset, context)? as i32)
+}
+
+fn read_f32_le(bytes: &[u8], offset: usize, context: &str) -> WinctlResult<f32> {
+    Ok(f32::from_bits(read_u32_le(bytes, offset, context)?))
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize, context: &str) -> WinctlResult<u64> {
+    let end = offset
+        .checked_add(8)
+        .ok_or_else(|| WinctlError::ParseError(format!("{context}: offset overflow")))?;
+    let slice = bytes
+        .get(offset..end)
+        .ok_or_else(|| WinctlError::ParseError(format!("{context}: truncated u64 at offset {offset}")))?;
+    let arr: [u8; 8] = slice
+        .try_into()
+        .map_err(|_| WinctlError::ParseError(format!("{context}: invalid 8-byte slice")))?;
+    Ok(u64::from_le_bytes(arr))
+}
+
 pub fn decode_propvar_r4_array(bytes: &[u8]) -> WinctlResult<Vec<f32>> {
     if bytes.len() < 16 {
         return Err(WinctlError::ParseError(format!(
@@ -182,7 +218,7 @@ pub fn decode_propvar_r4_array(bytes: &[u8]) -> WinctlResult<Vec<f32>> {
         )));
     }
     let offset_64 = if bytes.len() >= 24 {
-        u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize
+        usize::try_from(read_u64_le(bytes, 8, "VT_ARRAY|VT_R4 data offset")?).unwrap_or(usize::MAX)
     } else {
         16usize
     };
@@ -217,19 +253,25 @@ pub fn parse_serialized_prop_storage(bytes: &[u8]) -> WinctlResult<Vec<Serialize
     let mut storages = Vec::new();
     let mut offset = 0usize;
 
-    while offset + 4 <= bytes.len() {
-        let storage_size = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+    while offset.checked_add(4).is_some_and(|end| end <= bytes.len()) {
+        let storage_size = usize::try_from(read_u32_le(bytes, offset, "1SPS storage_size")?)
+            .map_err(|_| WinctlError::ParseError("1SPS storage_size exceeds platform usize".to_string()))?;
         if storage_size == 0 {
             break;
         }
-        if storage_size < 24 || offset + storage_size > bytes.len() {
+        let Some(block_end) = offset.checked_add(storage_size) else {
+            return Err(WinctlError::ParseError(format!(
+                "1SPS storage_size {storage_size} overflows offset {offset}"
+            )));
+        };
+        if storage_size < 24 || block_end > bytes.len() {
             return Err(WinctlError::ParseError(format!(
                 "invalid 1SPS storage_size {storage_size} at offset {offset} (total {})",
                 bytes.len()
             )));
         }
-        let block = &bytes[offset..offset + storage_size];
-        let version = u32::from_le_bytes(block[4..8].try_into().unwrap());
+        let block = &bytes[offset..block_end];
+        let version = read_u32_le(block, 4, "1SPS version")?;
         if version != SERIALIZED_PROPSTORAGE_MAGIC {
             return Err(WinctlError::ParseError(format!(
                 "invalid SERIALIZEDPROPSTORAGE version {version:#010x} (expected {SERIALIZED_PROPSTORAGE_MAGIC:#010x})"
@@ -241,28 +283,38 @@ pub fn parse_serialized_prop_storage(bytes: &[u8]) -> WinctlResult<Vec<Serialize
 
         let mut pos = 24usize;
         let mut entries = Vec::new();
-        while pos + 4 <= block.len() {
-            let value_size = u32::from_le_bytes(block[pos..pos + 4].try_into().unwrap()) as usize;
+        while pos.checked_add(4).is_some_and(|end| end <= block.len()) {
+            let value_size = usize::try_from(read_u32_le(block, pos, "1SPS value_size")?)
+                .map_err(|_| WinctlError::ParseError("1SPS value_size exceeds platform usize".to_string()))?;
             if value_size == 0 {
                 break;
             }
-            if value_size < 13 || pos + value_size > block.len() {
+            let Some(val_end) = pos.checked_add(value_size) else {
+                return Err(WinctlError::ParseError(format!(
+                    "1SPS value_size {value_size} overflows block offset {pos}"
+                )));
+            };
+            if value_size < 13 || val_end > block.len() {
                 return Err(WinctlError::ParseError(format!(
                     "invalid 1SPS value_size {value_size} at block offset {pos}"
                 )));
             }
-            let val_slice = &block[pos..pos + value_size];
-            let id_or_name_size = u32::from_le_bytes(val_slice[4..8].try_into().unwrap());
+            let val_slice = &block[pos..val_end];
+            let id_or_name_size = read_u32_le(val_slice, 4, "1SPS id_or_name_size")?;
             let _reserved = val_slice[8];
 
             let (key, typed_offset) = if is_named {
-                let name_bytes_len = id_or_name_size as usize;
-                if 9 + name_bytes_len > val_slice.len() || !name_bytes_len.is_multiple_of(2) {
+                let name_bytes_len = usize::try_from(id_or_name_size)
+                    .map_err(|_| WinctlError::ParseError("1SPS UTF-16 property name length overflow".to_string()))?;
+                let name_end = 9usize
+                    .checked_add(name_bytes_len)
+                    .ok_or_else(|| WinctlError::ParseError("1SPS UTF-16 property name offset overflow".to_string()))?;
+                if name_end > val_slice.len() || !name_bytes_len.is_multiple_of(2) {
                     return Err(WinctlError::ParseError(
                         "invalid UTF-16 property name length in 1SPS".to_string(),
                     ));
                 }
-                let raw_name = &val_slice[9..9 + name_bytes_len];
+                let raw_name = &val_slice[9..name_end];
                 let units: Vec<u16> = raw_name
                     .as_chunks::<2>()
                     .0
@@ -270,21 +322,26 @@ pub fn parse_serialized_prop_storage(bytes: &[u8]) -> WinctlResult<Vec<Serialize
                     .map(|c| u16::from_le_bytes(*c))
                     .collect();
                 let name = String::from_utf16_lossy(&units).trim_end_matches('\0').to_string();
-                (PropertyKeyId::Name(name), 9 + name_bytes_len)
+                (PropertyKeyId::Name(name), name_end)
             } else {
                 (PropertyKeyId::Pid(id_or_name_size), 9)
             };
 
-            if typed_offset + 4 > val_slice.len() {
+            let Some(payload_start) = typed_offset.checked_add(4) else {
+                return Err(WinctlError::ParseError(
+                    "TypedPropertyValue offset overflow in 1SPS".to_string(),
+                ));
+            };
+            if payload_start > val_slice.len() {
                 return Err(WinctlError::ParseError(
                     "truncated TypedPropertyValue header in 1SPS".to_string(),
                 ));
             }
             let vt = u16::from_le_bytes([val_slice[typed_offset], val_slice[typed_offset + 1]]);
-            let payload = &val_slice[typed_offset + 4..];
+            let payload = &val_slice[payload_start..];
             let value = decode_1sps_typed_value(vt, payload)?;
             entries.push(SerializedPropertyEntry { key, vt, value });
-            pos += value_size;
+            pos = val_end;
         }
 
         storages.push(SerializedPropertyStorage {
@@ -292,7 +349,7 @@ pub fn parse_serialized_prop_storage(bytes: &[u8]) -> WinctlResult<Vec<Serialize
             fmtid_guid: format_mixed_endian_guid(&fmtid),
             entries,
         });
-        offset += storage_size;
+        offset = block_end;
     }
 
     if storages.is_empty() {
@@ -310,23 +367,19 @@ fn decode_1sps_typed_value(vt: u16, payload: &[u8]) -> WinctlResult<SerializedPr
             if payload.len() < 4 {
                 return Err(WinctlError::ParseError("truncated VT_I4 in 1SPS".to_string()));
             }
-            Ok(SerializedPropertyValue::I4(i32::from_le_bytes(
-                payload[..4].try_into().unwrap(),
-            )))
+            Ok(SerializedPropertyValue::I4(read_i32_le(payload, 0, "1SPS VT_I4")?))
         }
         VT_UI4 => {
             if payload.len() < 4 {
                 return Err(WinctlError::ParseError("truncated VT_UI4 in 1SPS".to_string()));
             }
-            Ok(SerializedPropertyValue::U4(u32::from_le_bytes(
-                payload[..4].try_into().unwrap(),
-            )))
+            Ok(SerializedPropertyValue::U4(read_u32_le(payload, 0, "1SPS VT_UI4")?))
         }
         VT_R4 => {
             if payload.len() < 4 {
                 return Err(WinctlError::ParseError("truncated VT_R4 in 1SPS".to_string()));
             }
-            let v = f32::from_le_bytes(payload[..4].try_into().unwrap());
+            let v = read_f32_le(payload, 0, "1SPS VT_R4")?;
             if !v.is_finite() {
                 return Err(WinctlError::ParseError("non-finite VT_R4 in 1SPS".to_string()));
             }
@@ -345,14 +398,20 @@ fn decode_1sps_typed_value(vt: u16, payload: &[u8]) -> WinctlResult<SerializedPr
                     "truncated VT_LPWSTR length in 1SPS".to_string(),
                 ));
             }
-            let chars = u32::from_le_bytes(payload[..4].try_into().unwrap()) as usize;
-            let byte_len = chars * 2;
-            if 4 + byte_len > payload.len() {
+            let chars = usize::try_from(read_u32_le(payload, 0, "1SPS VT_LPWSTR length")?)
+                .map_err(|_| WinctlError::ParseError("VT_LPWSTR length overflow in 1SPS".to_string()))?;
+            let byte_len = chars
+                .checked_mul(2)
+                .ok_or_else(|| WinctlError::ParseError("VT_LPWSTR byte length overflow in 1SPS".to_string()))?;
+            let end = 4usize
+                .checked_add(byte_len)
+                .ok_or_else(|| WinctlError::ParseError("VT_LPWSTR offset overflow in 1SPS".to_string()))?;
+            if end > payload.len() {
                 return Err(WinctlError::ParseError(
                     "truncated VT_LPWSTR string in 1SPS".to_string(),
                 ));
             }
-            let units: Vec<u16> = payload[4..4 + byte_len]
+            let units: Vec<u16> = payload[4..end]
                 .as_chunks::<2>()
                 .0
                 .iter()
@@ -366,11 +425,15 @@ fn decode_1sps_typed_value(vt: u16, payload: &[u8]) -> WinctlResult<SerializedPr
             if payload.len() < 4 {
                 return Err(WinctlError::ParseError("truncated VT_BLOB length in 1SPS".to_string()));
             }
-            let byte_len = u32::from_le_bytes(payload[..4].try_into().unwrap()) as usize;
-            if 4 + byte_len > payload.len() {
+            let byte_len = usize::try_from(read_u32_le(payload, 0, "1SPS VT_BLOB length")?)
+                .map_err(|_| WinctlError::ParseError("VT_BLOB length overflow in 1SPS".to_string()))?;
+            let end = 4usize
+                .checked_add(byte_len)
+                .ok_or_else(|| WinctlError::ParseError("VT_BLOB offset overflow in 1SPS".to_string()))?;
+            if end > payload.len() {
                 return Err(WinctlError::ParseError("truncated VT_BLOB bytes in 1SPS".to_string()));
             }
-            Ok(SerializedPropertyValue::Blob(payload[4..4 + byte_len].to_vec()))
+            Ok(SerializedPropertyValue::Blob(payload[4..end].to_vec()))
         }
         VT_VECTOR_R4 | VT_ARRAY_R4 => {
             if payload.len() < 4 {
@@ -378,16 +441,22 @@ fn decode_1sps_typed_value(vt: u16, payload: &[u8]) -> WinctlResult<SerializedPr
                     "truncated VT_VECTOR|VT_R4 count in 1SPS".to_string(),
                 ));
             }
-            let count = u32::from_le_bytes(payload[..4].try_into().unwrap()) as usize;
-            if 4 + count * 4 > payload.len() {
+            let count = usize::try_from(read_u32_le(payload, 0, "1SPS VT_VECTOR|VT_R4 count")?)
+                .map_err(|_| WinctlError::ParseError("VT_VECTOR|VT_R4 count overflow in 1SPS".to_string()))?;
+            let data_bytes = count
+                .checked_mul(4)
+                .ok_or_else(|| WinctlError::ParseError("VT_VECTOR|VT_R4 byte length overflow in 1SPS".to_string()))?;
+            let end = 4usize
+                .checked_add(data_bytes)
+                .ok_or_else(|| WinctlError::ParseError("VT_VECTOR|VT_R4 offset overflow in 1SPS".to_string()))?;
+            if end > payload.len() {
                 return Err(WinctlError::ParseError(
                     "truncated VT_VECTOR|VT_R4 elements in 1SPS".to_string(),
                 ));
             }
             let mut list = Vec::with_capacity(count);
-            for i in 0..count {
-                let off = 4 + i * 4;
-                let v = f32::from_le_bytes(payload[off..off + 4].try_into().unwrap());
+            for chunk in payload[4..end].as_chunks::<4>().0 {
+                let v = f32::from_le_bytes(*chunk);
                 if !v.is_finite() {
                     return Err(WinctlError::ParseError("non-finite f32 in 1SPS R4 list".to_string()));
                 }
@@ -667,11 +736,23 @@ struct AppAudioConfigUpdateRequest {
 
 pub struct AppAudioConfigUpdateAction {
     backend: Arc<dyn AudioBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 
 impl AppAudioConfigUpdateAction {
     pub fn new(backend: Arc<dyn AudioBackend>) -> Self {
-        Self { backend }
+        Self::with_rollback_store(backend, Arc::new(RollbackStore::in_memory()))
+    }
+
+    pub fn with_rollback_store(backend: Arc<dyn AudioBackend>, rollback_store: Arc<RollbackStore>) -> Self {
+        Self {
+            backend,
+            rollback_store,
+        }
+    }
+
+    pub fn rollback_store(&self) -> &Arc<RollbackStore> {
+        &self.rollback_store
     }
 }
 
@@ -762,15 +843,49 @@ impl ActionCommand for AppAudioConfigUpdateAction {
             ));
         }
 
+        let existing = self
+            .backend
+            .read_app_audio_configs()
+            .ok()
+            .and_then(|recs| recs.into_iter().find(|r| r.subkey.eq_ignore_ascii_case(trimmed_subkey)));
+        let decoded_before = existing.as_ref().map(decode_raw_record);
+        let restore_hint = if existing.is_some() {
+            format!(
+                "Restore PolicyConfig\\PropertyStore subkey '{trimmed_subkey}' to captured before_state.decoded via audio_app_config_update"
+            )
+        } else {
+            format!(
+                "Delete newly created PolicyConfig\\PropertyStore subkey '{trimmed_subkey}' via audio_app_config_update with delete_subkey=true"
+            )
+        };
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            trimmed_subkey,
+            json!({
+                "subkey": trimmed_subkey,
+                "existed_before": existing.is_some(),
+                "decoded": decoded_before,
+                "raw_blob_3_hex": existing.as_ref().and_then(|r| r.blob_3_volume.as_deref()).map(to_hex),
+                "raw_blob_4_hex": existing.as_ref().and_then(|r| r.blob_4_channels.as_deref()).map(to_hex),
+                "raw_blob_5_hex": existing.as_ref().and_then(|r| r.blob_5_mute.as_deref()).map(to_hex),
+            }),
+            restore_hint,
+            true,
+        );
+
         self.backend
             .write_app_audio_config(trimmed_subkey, &patch)
             .map_err(McpToolError::from)?;
-        Ok(json!({
-            "dry_run": false,
-            "applied": true,
-            "subkey": trimmed_subkey,
-            "patch": patch,
-        }))
+        record_and_attach_rollback_snapshot(
+            &self.rollback_store,
+            json!({
+                "dry_run": false,
+                "applied": true,
+                "subkey": trimmed_subkey,
+                "patch": patch,
+            }),
+            snapshot,
+        )
     }
 }
 

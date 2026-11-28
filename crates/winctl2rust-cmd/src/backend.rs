@@ -109,6 +109,9 @@ impl MockCmdBackend {
 #[cfg(any(test, feature = "test-support"))]
 impl CmdBackend for MockCmdBackend {
     fn execute_script(&self, cmd: &ScriptCommand) -> WinctlResult<ScriptStepResult> {
+        if let ScriptCommand::Shortcut { title, .. } = cmd {
+            crate::script::validate_shortcut_title(title)?;
+        }
         self.executed_scripts.lock().unwrap().push(cmd.verb_name().to_string());
         Ok(ScriptStepResult {
             verb: cmd.verb_name().to_string(),

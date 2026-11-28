@@ -1,13 +1,15 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Local, NaiveDateTime, NaiveTime, TimeDelta, TimeZone};
-use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError};
+use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError, RollbackSnapshot, RollbackStore};
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, TableData, TableError, TableProvider, TableQuery, TableSchema, apply_query,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use winctl2rust_core::{WinctlError, WinctlResult, dry_run_preview, validate_r4_compliance};
+use winctl2rust_core::{
+    WinctlError, WinctlResult, dry_run_preview, record_and_attach_rollback_snapshot, validate_r4_compliance,
+};
 
 use crate::backend::CmdBackend;
 
@@ -346,11 +348,23 @@ impl TableProvider for AtNowTasksTableProvider {
 
 pub struct AtNowAction {
     backend: Arc<dyn CmdBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 
 impl AtNowAction {
     pub fn new(backend: Arc<dyn CmdBackend>) -> Self {
-        Self { backend }
+        Self::with_rollback_store(backend, Arc::new(RollbackStore::in_memory()))
+    }
+
+    pub fn with_rollback_store(backend: Arc<dyn CmdBackend>, rollback_store: Arc<RollbackStore>) -> Self {
+        Self {
+            backend,
+            rollback_store,
+        }
+    }
+
+    pub fn rollback_store(&self) -> &Arc<RollbackStore> {
+        &self.rollback_store
     }
 }
 
@@ -364,7 +378,7 @@ impl ActionCommand for AtNowAction {
     }
 
     fn risk_level(&self) -> ActionRiskLevel {
-        ActionRiskLevel::Mutating
+        ActionRiskLevel::PrivilegedMutating
     }
 
     fn input_schema(&self) -> Value {
@@ -424,12 +438,53 @@ impl ActionCommand for AtNowAction {
             ));
         }
 
+        let existing_task = self
+            .backend
+            .list_scheduled_tasks(&req.folder_path)
+            .ok()
+            .and_then(|tasks| {
+                tasks
+                    .into_iter()
+                    .find(|t| t.task_name.eq_ignore_ascii_case(&req.task_name))
+            });
+        let full_task_path = if req.folder_path.ends_with('\\') {
+            format!("{}{}", req.folder_path, req.task_name)
+        } else {
+            format!("{}\\{}", req.folder_path, req.task_name)
+        };
+        let restore_hint = match &existing_task {
+            Some(_) => {
+                format!("Re-register prior scheduled task definition for '{full_task_path}' from captured before_state")
+            }
+            None => format!(
+                "Remove newly scheduled task '{full_task_path}' via Task Scheduler (schtasks /Delete /TN \"{full_task_path}\" /F)"
+            ),
+        };
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            full_task_path,
+            json!({
+                "folder_path": req.folder_path,
+                "task_name": req.task_name,
+                "existed_before": existing_task.is_some(),
+                "existing_task": existing_task,
+                "run_as_system": req.run_as_system,
+                "highest_privileges": req.highest_privileges,
+            }),
+            restore_hint,
+            true,
+        );
+
         let res = self.backend.schedule_task(&req).map_err(McpToolError::from)?;
-        Ok(json!({
-            "dry_run": false,
-            "applied": true,
-            "result": res,
-        }))
+        record_and_attach_rollback_snapshot(
+            &self.rollback_store,
+            json!({
+                "dry_run": false,
+                "applied": true,
+                "result": res,
+            }),
+            snapshot,
+        )
     }
 }
 

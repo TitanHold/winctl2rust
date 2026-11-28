@@ -1,7 +1,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use guap_mcp::{ActionCommand, ActionRiskLevel, McpServerRegistry};
+use guap_mcp::{ActionCommand, ActionRiskLevel, McpServerRegistry, RollbackStore};
 use guap_table::TableProvider;
 use serde::{Deserialize, Serialize};
 
@@ -83,7 +83,7 @@ static SUITE_CATALOG: &[SuiteToolInfo] = &[
         display_name: "One-Shot Task Scheduler",
         category: ToolCategory::Cmd,
         summary: "Schedule one-shot delayed tasks via Windows Task Scheduler v2 ITaskService",
-        risk_level: ActionRiskLevel::Mutating,
+        risk_level: ActionRiskLevel::PrivilegedMutating,
         requires_elevation: false,
         supports_dry_run: true,
         table_ids: &["cmd_atnow_tasks"],
@@ -301,11 +301,19 @@ pub struct ToolBundle {
     pub providers: Vec<Arc<dyn TableProvider>>,
     pub actions: Vec<Arc<dyn ActionCommand>>,
     pub tools: Vec<SuiteToolInfo>,
+    pub rollback_store: Arc<RollbackStore>,
 }
 
 impl ToolBundle {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_rollback_store(rollback_store: Arc<RollbackStore>) -> Self {
+        Self {
+            rollback_store,
+            ..Self::default()
+        }
     }
 
     pub fn merge(&mut self, other: ToolBundle) {

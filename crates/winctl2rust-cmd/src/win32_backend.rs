@@ -75,7 +75,7 @@ use crate::from_proc::{
 use crate::run::{LaunchProfile, LaunchResult, PriorityClass, RunAsMode, WindowState};
 use crate::script::{
     ClipboardOp, MuteMode, PowerAction, RegValueKind, ScriptCommand, ScriptStepResult, ServiceAction, WinAction,
-    WinSelector, apply_ini_operation,
+    WinSelector, apply_ini_operation, validate_shortcut_title,
 };
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -453,8 +453,9 @@ impl CmdBackend for Win32CmdBackend {
                             .map_err(|e| map_win32_err(e, "IShellLinkW::SetHotkey"))?;
                     }
                 }
+                let safe_title = validate_shortcut_title(title)?;
                 let mut lnk_path = PathBuf::from(folder);
-                lnk_path.push(format!("{title}.lnk"));
+                lnk_path.push(format!("{safe_title}.lnk"));
                 let persist: IPersistFile = link.cast().map_err(|e| map_win32_err(e, "IPersistFile cast"))?;
                 let path_h = HSTRING::from(lnk_path.to_string_lossy().as_ref());
                 unsafe { persist.Save(&path_h, true) }.map_err(|e| map_win32_err(e, "IPersistFile::Save"))?;

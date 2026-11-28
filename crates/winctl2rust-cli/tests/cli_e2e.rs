@@ -466,3 +466,121 @@ fn real_winctl2rust_binary_e2e_help_dry_run_policy_and_mcp_stdio() {
     assert_eq!(resps[2]["result"]["isError"], json!(false));
     assert_eq!(resps[3]["error"]["code"], json!(-32003));
 }
+
+#[test]
+fn cli_mcp_honors_global_allow_mutating_and_dry_run_only_flags() {
+    use guap_mcp::PolicyMode;
+    use winctl2rust_cli::resolve_mcp_policy;
+
+    let check_policy = |argv: &[&str], expected: PolicyMode| {
+        let cli = Cli::try_parse_from(argv).unwrap();
+        let Commands::Mcp(ref mcp_args) = cli.command else {
+            panic!("expected Mcp subcommand for {argv:?}");
+        };
+        assert_eq!(resolve_mcp_policy(&cli, mcp_args), expected, "argv={argv:?}");
+    };
+
+    check_policy(&["winctl2rust", "mcp"], PolicyMode::ReadOnlyOnly);
+    check_policy(&["winctl2rust", "--allow-mutating", "mcp"], PolicyMode::AllowMutating);
+    check_policy(&["winctl2rust", "mcp", "--allow-mutating"], PolicyMode::AllowMutating);
+    check_policy(&["winctl2rust", "--dry-run-only", "mcp"], PolicyMode::DryRunOnly);
+    check_policy(&["winctl2rust", "mcp", "--dry-run-only"], PolicyMode::DryRunOnly);
+    check_policy(
+        &["winctl2rust", "--allow-mutating", "--dry-run-only", "mcp"],
+        PolicyMode::DryRunOnly,
+    );
+    check_policy(
+        &["winctl2rust", "--allow-mutating", "mcp", "--dry-run-only"],
+        PolicyMode::DryRunOnly,
+    );
+    check_policy(
+        &["winctl2rust", "mcp", "--allow-mutating", "--dry-run-only"],
+        PolicyMode::DryRunOnly,
+    );
+
+    // Direct CLI --dry-run-only overrides --allow-mutating --confirm-destructive (0 mutations)
+    let (bundle, handles) = make_mock_bundle();
+    let dir = tempdir().unwrap();
+    let preview_out = dir.path().join("dry_only.json");
+    let cli_dry_only = Cli::try_parse_from([
+        "winctl2rust",
+        "--dry-run-only",
+        "--allow-mutating",
+        "--confirm-destructive",
+        "--output",
+        preview_out.to_str().unwrap(),
+        "cmd",
+        "script",
+        "--script",
+        "beep 440 100",
+    ])
+    .unwrap();
+    run_cli_with_bundle(&cli_dry_only, &bundle).unwrap();
+    let preview_val: Value = serde_json::from_str(&fs::read_to_string(&preview_out).unwrap()).unwrap();
+    assert_eq!(preview_val["dry_run"], json!(true));
+    assert_eq!(preview_val["applied"], json!(false));
+    assert!(handles.cmd.executed_scripts.lock().unwrap().is_empty());
+
+    // Live binary E2E: `winctl2rust --allow-mutating mcp` and `winctl2rust --dry-run-only mcp`
+    let bin = env!("CARGO_BIN_EXE_winctl2rust");
+    let run_mcp_probe = |args: &[&str]| -> Vec<Value> {
+        let mut child = Command::new(bin)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let reqs = [
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "cmd_script", "arguments": { "script": "beep 440 100", "dry_run": true } }
+            })
+            .to_string(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "cmd_script", "arguments": { "script": "beep 440 100", "dry_run": false } }
+            })
+            .to_string(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "cmd_script",
+                    "arguments": { "script": "beep 440 100", "dry_run": false, "confirm_destructive": true }
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        child.stdin.as_mut().unwrap().write_all(reqs.as_bytes()).unwrap();
+        drop(child.stdin.take());
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect()
+    };
+
+    // Global `--allow-mutating mcp` must NOT stay stuck in ReadOnlyOnly:
+    // dry_run=true preview succeeds (isError=false), unconfirmed dry_run=false returns -32003
+    let allow_resps = run_mcp_probe(&["--allow-mutating", "mcp"]);
+    assert_eq!(allow_resps.len(), 3);
+    assert_eq!(allow_resps[0]["result"]["isError"], json!(false));
+    assert_eq!(allow_resps[1]["error"]["code"], json!(-32003));
+
+    // `--dry-run-only mcp` allows dry_run=true preview and rejects even confirmed dry_run=false with -32003
+    let dry_resps = run_mcp_probe(&["--allow-mutating", "--dry-run-only", "mcp"]);
+    assert_eq!(dry_resps.len(), 3);
+    assert_eq!(dry_resps[0]["result"]["isError"], json!(false));
+    assert_eq!(dry_resps[1]["error"]["code"], json!(-32003));
+    assert_eq!(dry_resps[2]["error"]["code"], json!(-32003));
+}

@@ -2,13 +2,15 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError};
+use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError, RollbackSnapshot, RollbackStore};
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, TableData, TableError, TableProvider, TableQuery, TableSchema, apply_query,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use winctl2rust_core::{WinctlError, WinctlResult, dry_run_preview, validate_r4_compliance};
+use winctl2rust_core::{
+    WinctlError, WinctlResult, dry_run_preview, record_and_attach_rollback_snapshot, validate_r4_compliance,
+};
 
 use crate::backend::{DesktopBackend, RawVideoFrame, VideoPixelFormat, WebcamDeviceInfo, validate_safe_path};
 use crate::clipboard::sha256_hex;
@@ -319,11 +321,23 @@ struct WebcamCaptureInput {
 
 pub struct WebcamCaptureAction {
     backend: Arc<dyn DesktopBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 
 impl WebcamCaptureAction {
     pub fn new(backend: Arc<dyn DesktopBackend>) -> Self {
-        Self { backend }
+        Self::with_rollback_store(backend, Arc::new(RollbackStore::in_memory()))
+    }
+
+    pub fn with_rollback_store(backend: Arc<dyn DesktopBackend>, rollback_store: Arc<RollbackStore>) -> Self {
+        Self {
+            backend,
+            rollback_store,
+        }
+    }
+
+    pub fn rollback_store(&self) -> &Arc<RollbackStore> {
+        &self.rollback_store
     }
 }
 
@@ -391,6 +405,19 @@ impl ActionCommand for WebcamCaptureAction {
             ));
         }
 
+        let out_p = Path::new(&output_path);
+        let existed_before = out_p.exists();
+        let prior_meta = if existed_before {
+            fs::read(out_p).ok().map(|b| {
+                json!({
+                    "size_bytes": b.len(),
+                    "sha256": sha256_hex(&b),
+                })
+            })
+        } else {
+            None
+        };
+
         let frame = self
             .backend
             .capture_webcam_frame(device_index)
@@ -399,7 +426,6 @@ impl ActionCommand for WebcamCaptureAction {
             StillImageFormat::Bmp => encode_bmp_24(&frame).map_err(McpToolError::from)?,
             StillImageFormat::Ppm => encode_ppm_p6(&frame).map_err(McpToolError::from)?,
         };
-        let out_p = Path::new(&output_path);
         if let Some(parent) = out_p.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -409,17 +435,39 @@ impl ActionCommand for WebcamCaptureAction {
         fs::write(out_p, &encoded)
             .map_err(|e| McpToolError::ExecutionFailed(format!("failed to write '{output_path}': {e}")))?;
 
-        Ok(json!({
-            "dry_run": false,
-            "applied": true,
-            "device_index": device_index,
-            "output_path": output_path,
-            "format": img_format.label(),
-            "width": frame.width,
-            "height": frame.height,
-            "source_pixel_format": frame.pixel_format.label(),
-            "bytes_written": encoded.len(),
-            "sha256": sha256_hex(&encoded),
-        }))
+        let restore_hint = if !existed_before {
+            format!("Delete newly created capture image '{output_path}'")
+        } else {
+            format!("File '{output_path}' existed prior to capture; restore from backup using before_state.prior_file")
+        };
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            output_path.clone(),
+            json!({
+                "output_path": output_path,
+                "device_index": device_index,
+                "existed_before": existed_before,
+                "prior_file": prior_meta,
+            }),
+            restore_hint,
+            !existed_before,
+        );
+
+        record_and_attach_rollback_snapshot(
+            &self.rollback_store,
+            json!({
+                "dry_run": false,
+                "applied": true,
+                "device_index": device_index,
+                "output_path": output_path,
+                "format": img_format.label(),
+                "width": frame.width,
+                "height": frame.height,
+                "source_pixel_format": frame.pixel_format.label(),
+                "bytes_written": encoded.len(),
+                "sha256": sha256_hex(&encoded),
+            }),
+            snapshot,
+        )
     }
 }

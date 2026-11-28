@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
+publish = false
 description = "Window properties, top-level windows, child HWND trees, control data export, clipboard formats/history, global hotkeys, keyboard state, OpenType fonts, and webcam capture for winctl2rust"
 
 [features]

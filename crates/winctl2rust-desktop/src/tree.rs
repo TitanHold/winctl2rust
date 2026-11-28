@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
-use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError};
+use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError, RollbackSnapshot, RollbackStore};
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, TableData, TableError, TableProvider, TableQuery, TableSchema, apply_query,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use winctl2rust_core::{dry_run_preview, validate_r4_compliance};
+use winctl2rust_core::{dry_run_preview, record_and_attach_rollback_snapshot, validate_r4_compliance};
 
 use crate::backend::{DesktopBackend, TreeControlOp, TreeWindowNode, format_hwnd, parse_hwnd};
 
@@ -107,11 +107,23 @@ struct TreeControlInput {
 
 pub struct TreeControlAction {
     backend: Arc<dyn DesktopBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 
 impl TreeControlAction {
     pub fn new(backend: Arc<dyn DesktopBackend>) -> Self {
-        Self { backend }
+        Self::with_rollback_store(backend, Arc::new(RollbackStore::in_memory()))
+    }
+
+    pub fn with_rollback_store(backend: Arc<dyn DesktopBackend>, rollback_store: Arc<RollbackStore>) -> Self {
+        Self {
+            backend,
+            rollback_store,
+        }
+    }
+
+    pub fn rollback_store(&self) -> &Arc<RollbackStore> {
+        &self.rollback_store
     }
 }
 
@@ -207,14 +219,37 @@ impl ActionCommand for TreeControlAction {
             ));
         }
 
+        let before_node = self
+            .backend
+            .list_window_tree()
+            .ok()
+            .and_then(|nodes| nodes.into_iter().find(|n| n.hwnd == hwnd));
+        let hwnd_hex = format_hwnd(hwnd);
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            hwnd_hex.clone(),
+            json!({
+                "operation": op_norm,
+                "node": before_node,
+            }),
+            format!(
+                "Restore control {hwnd_hex} text/bounds/visibility from before_state.node via desktop_tree_control"
+            ),
+            true,
+        );
+
         let res = self
             .backend
             .control_tree_window(hwnd, &parsed_op)
             .map_err(McpToolError::from)?;
-        Ok(json!({
-            "dry_run": false,
-            "applied": true,
-            "result": res,
-        }))
+        record_and_attach_rollback_snapshot(
+            &self.rollback_store,
+            json!({
+                "dry_run": false,
+                "applied": true,
+                "result": res,
+            }),
+            snapshot,
+        )
     }
 }

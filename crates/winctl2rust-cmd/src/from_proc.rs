@@ -1,12 +1,14 @@
 use std::sync::Arc;
 
-use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError};
+use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError, RollbackSnapshot, RollbackStore};
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, TableData, TableError, TableProvider, TableQuery, TableSchema, apply_query,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use winctl2rust_core::{WinctlError, WinctlResult, dry_run_preview, validate_r4_compliance};
+use winctl2rust_core::{
+    WinctlError, WinctlResult, dry_run_preview, record_and_attach_rollback_snapshot, validate_r4_compliance,
+};
 
 use crate::backend::CmdBackend;
 use crate::run::quote_windows_arg;
@@ -142,11 +144,23 @@ impl TableProvider for FromProcessTableProvider {
 
 pub struct FromProcessAction {
     backend: Arc<dyn CmdBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 
 impl FromProcessAction {
     pub fn new(backend: Arc<dyn CmdBackend>) -> Self {
-        Self { backend }
+        Self::with_rollback_store(backend, Arc::new(RollbackStore::in_memory()))
+    }
+
+    pub fn with_rollback_store(backend: Arc<dyn CmdBackend>, rollback_store: Arc<RollbackStore>) -> Self {
+        Self {
+            backend,
+            rollback_store,
+        }
+    }
+
+    pub fn rollback_store(&self) -> &Arc<RollbackStore> {
+        &self.rollback_store
     }
 }
 
@@ -199,11 +213,37 @@ impl ActionCommand for FromProcessAction {
             ));
         }
 
+        let parent_summary = self
+            .backend
+            .list_candidate_processes()
+            .ok()
+            .and_then(|procs| procs.into_iter().find(|p| p.pid == req.parent_pid));
+        let before_state = json!({
+            "parent_pid": req.parent_pid,
+            "parent_process": parent_summary,
+            "child_exe": req.child_exe,
+            "command_line": req.build_command_line(),
+            "working_dir": req.working_dir,
+        });
+
         let res = self.backend.spawn_from_parent(&req).map_err(McpToolError::from)?;
-        Ok(json!({
-            "dry_run": false,
-            "applied": true,
-            "result": res,
-        }))
+        let snapshot = RollbackSnapshot::non_restorable(
+            self.command_id(),
+            format!("pid:{}:{}", req.parent_pid, req.child_exe),
+            before_state,
+            format!(
+                "Parent-attributed process spawn is irreversible; terminate child PID {} if still running",
+                res.child_pid
+            ),
+        );
+        record_and_attach_rollback_snapshot(
+            &self.rollback_store,
+            json!({
+                "dry_run": false,
+                "applied": true,
+                "result": res,
+            }),
+            snapshot,
+        )
     }
 }

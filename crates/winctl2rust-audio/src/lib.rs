@@ -12,7 +12,7 @@ pub mod win32_backend;
 
 use std::sync::Arc;
 
-use guap_mcp::ActionCommand;
+use guap_mcp::{ActionCommand, RollbackStore};
 use guap_table::TableProvider;
 use winctl2rust_core::{ToolBundle, ToolCategory, builtin_suite_catalog};
 
@@ -43,15 +43,35 @@ pub fn providers(backend: Arc<dyn AudioBackend>) -> Vec<Arc<dyn TableProvider>> 
 }
 
 pub fn actions(backend: Arc<dyn AudioBackend>) -> Vec<Arc<dyn ActionCommand>> {
+    actions_with_rollback_store(backend, Arc::new(RollbackStore::in_memory()))
+}
+
+pub fn actions_with_rollback_store(
+    backend: Arc<dyn AudioBackend>,
+    rollback_store: Arc<RollbackStore>,
+) -> Vec<Arc<dyn ActionCommand>> {
     vec![
-        Arc::new(view::AudioViewControlAction::new(Arc::clone(&backend))),
-        Arc::new(ctl::AudioCtlAction::new(Arc::clone(&backend))),
-        Arc::new(app_config::AppAudioConfigUpdateAction::new(Arc::clone(&backend))),
-        Arc::new(wheel::WheelAction::new(backend)),
+        Arc::new(view::AudioViewControlAction::with_rollback_store(
+            Arc::clone(&backend),
+            Arc::clone(&rollback_store),
+        )),
+        Arc::new(ctl::AudioCtlAction::with_rollback_store(
+            Arc::clone(&backend),
+            Arc::clone(&rollback_store),
+        )),
+        Arc::new(app_config::AppAudioConfigUpdateAction::with_rollback_store(
+            Arc::clone(&backend),
+            Arc::clone(&rollback_store),
+        )),
+        Arc::new(wheel::WheelAction::with_rollback_store(backend, rollback_store)),
     ]
 }
 
 pub fn bundle(backend: Arc<dyn AudioBackend>) -> ToolBundle {
+    bundle_with_rollback_store(backend, Arc::new(RollbackStore::in_memory()))
+}
+
+pub fn bundle_with_rollback_store(backend: Arc<dyn AudioBackend>, rollback_store: Arc<RollbackStore>) -> ToolBundle {
     let tools = builtin_suite_catalog()
         .iter()
         .filter(|t| t.category == ToolCategory::Audio)
@@ -59,8 +79,9 @@ pub fn bundle(backend: Arc<dyn AudioBackend>) -> ToolBundle {
         .collect();
     ToolBundle {
         providers: providers(Arc::clone(&backend)),
-        actions: actions(backend),
+        actions: actions_with_rollback_store(backend, Arc::clone(&rollback_store)),
         tools,
+        rollback_store,
     }
 }
 
@@ -531,11 +552,20 @@ mod tests {
             assert_eq!(err.code, JsonRpcError::POLICY_DENIED);
         }
 
-        // AllowMutating without confirm_destructive -> -32003
+        // AllowMutating without confirm_destructive on dry_run=false -> -32003
         registry.set_policy(PolicyMode::AllowMutating);
         for (name, args) in &mutating_calls {
-            let err = registry.dispatch(name, args).unwrap_err();
+            let mut live_unconfirmed = args.clone();
+            live_unconfirmed["dry_run"] = json!(false);
+            let err = registry.dispatch(name, &live_unconfirmed).unwrap_err();
             assert_eq!(err.code, JsonRpcError::POLICY_DENIED);
+        }
+
+        // AllowMutating without confirm_destructive on dry_run=true -> safe preview without mutation
+        for (name, args) in &mutating_calls {
+            let res = registry.dispatch(name, args).unwrap();
+            assert_eq!(res["dry_run"], json!(true));
+            assert_eq!(res["applied"], json!(false));
         }
 
         // AllowMutating + confirm_destructive + dry_run -> preview without mutation
@@ -547,6 +577,7 @@ mod tests {
             assert_eq!(res["applied"], json!(false));
         }
         assert!(mock.action_log.lock().unwrap().is_empty());
+        assert!(audio_bundle.rollback_store.is_empty().unwrap());
 
         // Real mutations against MockAudioBackend
         let res_view = registry
@@ -556,6 +587,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(res_view["applied"], json!(true));
+        assert_eq!(res_view["rollback_snapshot"]["action"], json!("audio_view_control"));
+        assert_eq!(res_view["rollback_snapshot"]["restorable"], json!(true));
+        assert_eq!(
+            res_view["rollback_snapshot"]["before_state"]["previous_item"]["volume_percent"],
+            json!(65.0)
+        );
 
         let res_ctl = registry
             .dispatch(
@@ -564,6 +601,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(res_ctl["applied"], json!(true));
+        assert_eq!(res_ctl["rollback_snapshot"]["action"], json!("audio_ctl"));
+        assert_eq!(res_ctl["rollback_snapshot"]["restorable"], json!(true));
 
         let res_cfg = registry
             .dispatch(
@@ -572,6 +611,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(res_cfg["applied"], json!(true));
+        assert_eq!(res_cfg["rollback_snapshot"]["action"], json!("audio_app_config_update"));
+        assert_eq!(res_cfg["rollback_snapshot"]["restorable"], json!(true));
 
         let res_wheel = registry
             .dispatch(
@@ -580,6 +621,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(res_wheel["applied"], json!(true));
+        assert_eq!(res_wheel["rollback_snapshot"]["action"], json!("audio_wheel"));
+        assert_eq!(res_wheel["rollback_snapshot"]["restorable"], json!(true));
+        assert_eq!(audio_bundle.rollback_store.len().unwrap(), 4);
         assert!(!mock.action_log.lock().unwrap().is_empty());
 
         let provs = providers(mock);
@@ -781,6 +825,93 @@ mod tests {
         assert!(matches!(
             mock.write_app_audio_config("../bad", &bad_patch),
             Err(WinctlError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn regression_1sps_and_propvariant_reject_overflowing_and_truncated_inputs() {
+        // 1. storage_size = u32::MAX (offset + storage_size overflow guard)
+        let mut overflow_storage = Vec::new();
+        overflow_storage.extend_from_slice(&u32::MAX.to_le_bytes());
+        overflow_storage.extend_from_slice(b"1SPS");
+        overflow_storage.extend_from_slice(&FMTID_AUDIO_POLICY_BAG);
+        assert!(matches!(
+            parse_serialized_prop_storage(&overflow_storage),
+            Err(WinctlError::ParseError(_))
+        ));
+
+        // 2. Valid 24-byte header followed by overflowing value_size = u32::MAX
+        let mut overflow_val = Vec::new();
+        overflow_val.extend_from_slice(&32u32.to_le_bytes());
+        overflow_val.extend_from_slice(b"1SPS");
+        overflow_val.extend_from_slice(&FMTID_AUDIO_POLICY_BAG);
+        overflow_val.extend_from_slice(&u32::MAX.to_le_bytes());
+        overflow_val.extend_from_slice(&0u32.to_le_bytes());
+        assert!(matches!(
+            parse_serialized_prop_storage(&overflow_val),
+            Err(WinctlError::ParseError(_))
+        ));
+
+        // 3. Named user-defined property with overflowing UTF-16 name length = u32::MAX
+        let mut overflow_name = Vec::new();
+        overflow_name.extend_from_slice(&44u32.to_le_bytes());
+        overflow_name.extend_from_slice(b"1SPS");
+        overflow_name.extend_from_slice(&FMTID_USER_DEFINED_PROPERTIES);
+        overflow_name.extend_from_slice(&20u32.to_le_bytes()); // value_size
+        overflow_name.extend_from_slice(&u32::MAX.to_le_bytes()); // id_or_name_size
+        overflow_name.push(0); // reserved
+        overflow_name.extend_from_slice(&[0u8; 11]);
+        assert!(matches!(
+            parse_serialized_prop_storage(&overflow_name),
+            Err(WinctlError::ParseError(_))
+        ));
+
+        // 4. VT_LPWSTR with overflowing char count (0x8000_0001 * 2 overflows 32-bit, exceeds slice)
+        let mut overflow_lpwstr = Vec::new();
+        overflow_lpwstr.extend_from_slice(&44u32.to_le_bytes());
+        overflow_lpwstr.extend_from_slice(b"1SPS");
+        overflow_lpwstr.extend_from_slice(&FMTID_AUDIO_POLICY_BAG);
+        overflow_lpwstr.extend_from_slice(&20u32.to_le_bytes()); // value_size
+        overflow_lpwstr.extend_from_slice(&3u32.to_le_bytes()); // pid
+        overflow_lpwstr.push(0);
+        overflow_lpwstr.extend_from_slice(&VT_LPWSTR.to_le_bytes());
+        overflow_lpwstr.extend_from_slice(&0u16.to_le_bytes());
+        overflow_lpwstr.extend_from_slice(&0x8000_0001u32.to_le_bytes());
+        overflow_lpwstr.extend_from_slice(&[0u8; 3]);
+        assert!(matches!(
+            parse_serialized_prop_storage(&overflow_lpwstr),
+            Err(WinctlError::ParseError(_))
+        ));
+
+        // 5. VT_VECTOR_R4 with huge count = u32::MAX
+        let mut overflow_vec_r4 = Vec::new();
+        overflow_vec_r4.extend_from_slice(&44u32.to_le_bytes());
+        overflow_vec_r4.extend_from_slice(b"1SPS");
+        overflow_vec_r4.extend_from_slice(&FMTID_AUDIO_POLICY_BAG);
+        overflow_vec_r4.extend_from_slice(&20u32.to_le_bytes());
+        overflow_vec_r4.extend_from_slice(&4u32.to_le_bytes());
+        overflow_vec_r4.push(0);
+        overflow_vec_r4.extend_from_slice(&VT_VECTOR_R4.to_le_bytes());
+        overflow_vec_r4.extend_from_slice(&0u16.to_le_bytes());
+        overflow_vec_r4.extend_from_slice(&u32::MAX.to_le_bytes());
+        overflow_vec_r4.extend_from_slice(&[0u8; 3]);
+        assert!(matches!(
+            parse_serialized_prop_storage(&overflow_vec_r4),
+            Err(WinctlError::ParseError(_))
+        ));
+
+        // 6. Truncated PROPVARIANT blobs return ParseError without panicking
+        assert!(matches!(
+            decode_propvar_r4(&[0x04, 0x00]),
+            Err(WinctlError::ParseError(_))
+        ));
+        assert!(matches!(
+            decode_propvar_bool(&[0x0B, 0x00]),
+            Err(WinctlError::ParseError(_))
+        ));
+        assert!(matches!(
+            decode_propvar_r4_array(&[0x04, 0x20, 0x00]),
+            Err(WinctlError::ParseError(_))
         ));
     }
 

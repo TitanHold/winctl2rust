@@ -1,13 +1,15 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError};
+use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError, RollbackSnapshot, RollbackStore};
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, TableData, TableError, TableProvider, TableQuery, TableSchema, apply_query,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use winctl2rust_core::{WinctlError, WinctlResult, dry_run_preview, validate_r4_compliance};
+use winctl2rust_core::{
+    WinctlError, WinctlResult, dry_run_preview, record_and_attach_rollback_snapshot, validate_r4_compliance,
+};
 
 use crate::backend::CmdBackend;
 
@@ -565,11 +567,23 @@ impl ActionCommand for RunValidateAction {
 
 pub struct RunLaunchAction {
     backend: Arc<dyn CmdBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 
 impl RunLaunchAction {
     pub fn new(backend: Arc<dyn CmdBackend>) -> Self {
-        Self { backend }
+        Self::with_rollback_store(backend, Arc::new(RollbackStore::in_memory()))
+    }
+
+    pub fn with_rollback_store(backend: Arc<dyn CmdBackend>, rollback_store: Arc<RollbackStore>) -> Self {
+        Self {
+            backend,
+            rollback_store,
+        }
+    }
+
+    pub fn rollback_store(&self) -> &Arc<RollbackStore> {
+        &self.rollback_store
     }
 }
 
@@ -626,12 +640,37 @@ impl ActionCommand for RunLaunchAction {
             ));
         }
 
+        let before_state = json!({
+            "exe_path": profile.exe_path,
+            "command_line": profile.build_command_line(),
+            "working_dir": profile.working_dir,
+            "run_as_mode": profile.run_as_mode,
+            "priority_class": profile.priority_class,
+            "window_state": profile.window_state,
+            "process_existed_before": false,
+        });
         let res = self.backend.launch_process(&profile).map_err(McpToolError::from)?;
-        Ok(json!({
-            "dry_run": false,
-            "applied": true,
-            "result": res,
-        }))
+        let restore_hint = match res.pid {
+            Some(pid) => format!(
+                "Process launch is irreversible; terminate spawned PID {pid} ({}) if still running",
+                profile.exe_path
+            ),
+            None => format!(
+                "Process launch is irreversible; stop launched executable '{}' manually if still running",
+                profile.exe_path
+            ),
+        };
+        let snapshot =
+            RollbackSnapshot::non_restorable(self.command_id(), profile.exe_path, before_state, restore_hint);
+        record_and_attach_rollback_snapshot(
+            &self.rollback_store,
+            json!({
+                "dry_run": false,
+                "applied": true,
+                "result": res,
+            }),
+            snapshot,
+        )
     }
 }
 

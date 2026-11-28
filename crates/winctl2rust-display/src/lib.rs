@@ -14,7 +14,7 @@ pub mod win32_backend;
 
 use std::sync::Arc;
 
-use guap_mcp::ActionCommand;
+use guap_mcp::{ActionCommand, RollbackStore};
 use guap_table::TableProvider;
 use winctl2rust_core::{ToolBundle, ToolCategory, builtin_suite_catalog};
 
@@ -45,13 +45,27 @@ pub fn providers(backend: Arc<dyn DisplayBackend>) -> Vec<Arc<dyn TableProvider>
 }
 
 pub fn actions(backend: Arc<dyn DisplayBackend>) -> Vec<Arc<dyn ActionCommand>> {
+    actions_with_rollback_store(backend, Arc::new(RollbackStore::in_memory()))
+}
+
+pub fn actions_with_rollback_store(
+    backend: Arc<dyn DisplayBackend>,
+    rollback_store: Arc<RollbackStore>,
+) -> Vec<Arc<dyn ActionCommand>> {
     vec![
-        Arc::new(monitors::MonitorsApplyAction::new(Arc::clone(&backend))),
-        Arc::new(ddc::DdcSetVcpAction::new(backend)),
+        Arc::new(monitors::MonitorsApplyAction::with_rollback_store(
+            Arc::clone(&backend),
+            Arc::clone(&rollback_store),
+        )),
+        Arc::new(ddc::DdcSetVcpAction::with_rollback_store(backend, rollback_store)),
     ]
 }
 
 pub fn bundle(backend: Arc<dyn DisplayBackend>) -> ToolBundle {
+    bundle_with_rollback_store(backend, Arc::new(RollbackStore::in_memory()))
+}
+
+pub fn bundle_with_rollback_store(backend: Arc<dyn DisplayBackend>, rollback_store: Arc<RollbackStore>) -> ToolBundle {
     let tools = builtin_suite_catalog()
         .iter()
         .filter(|t| t.category == ToolCategory::Display)
@@ -59,8 +73,9 @@ pub fn bundle(backend: Arc<dyn DisplayBackend>) -> ToolBundle {
         .collect();
     ToolBundle {
         providers: providers(Arc::clone(&backend)),
-        actions: actions(backend),
+        actions: actions_with_rollback_store(backend, Arc::clone(&rollback_store)),
         tools,
+        rollback_store,
     }
 }
 
@@ -247,6 +262,24 @@ mod tests {
         assert!(caps.vcp.get(&0x10).unwrap().is_empty());
 
         assert!(parse_capabilities_string("(prot(monitor").is_err());
+        assert!(matches!(parse_capabilities_string(""), Err(WinctlError::ParseError(_))));
+        assert!(matches!(
+            parse_capabilities_string("   "),
+            Err(WinctlError::ParseError(_))
+        ));
+        assert!(matches!(
+            parse_capabilities_string(")"),
+            Err(WinctlError::ParseError(_))
+        ));
+        assert!(matches!(
+            parse_capabilities_string("(prot(monitor)))"),
+            Err(WinctlError::ParseError(_))
+        ));
+        let deeply_nested = format!("{}a{}", "(".repeat(128), ")".repeat(128));
+        assert!(matches!(
+            parse_capabilities_string(&deeply_nested),
+            Err(WinctlError::ParseError(_))
+        ));
     }
 
     #[test]
@@ -356,11 +389,22 @@ mod tests {
         }
 
         registry.set_policy(PolicyMode::AllowMutating);
+        // Unconfirmed dry_run=false under AllowMutating -> -32003
         for (name, args) in &mutating_calls {
-            let err = registry.dispatch(name, args).unwrap_err();
+            let mut live_unconfirmed = args.clone();
+            live_unconfirmed["dry_run"] = json!(false);
+            let err = registry.dispatch(name, &live_unconfirmed).unwrap_err();
             assert_eq!(err.code, JsonRpcError::POLICY_DENIED);
         }
 
+        // Unconfirmed dry_run=true under AllowMutating -> safe preview with 0 mutations
+        for (name, args) in &mutating_calls {
+            let res = registry.dispatch(name, args).unwrap();
+            assert_eq!(res["dry_run"], json!(true));
+            assert_eq!(res["applied"], json!(false));
+        }
+
+        // Confirmed dry_run=true under AllowMutating -> safe preview with 0 mutations
         for (name, args) in &mutating_calls {
             let mut payload = args.clone();
             payload["confirm_destructive"] = json!(true);
@@ -370,6 +414,7 @@ mod tests {
         }
         assert!(mock.action_log.lock().unwrap().is_empty());
         assert!(!profile_path.exists());
+        assert!(display_bundle.rollback_store.is_empty().unwrap());
 
         // Reject read-only VCP code write
         let ro_err = registry
@@ -388,6 +433,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(res_save["applied"], json!(true));
+        assert_eq!(res_save["rollback_snapshot"]["action"], json!("display_monitors_apply"));
         assert!(profile_path.exists());
 
         let res_pri = registry
@@ -397,6 +443,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(res_pri["applied"], json!(true));
+        assert_eq!(res_pri["rollback_snapshot"]["action"], json!("display_monitors_apply"));
+        assert_eq!(res_pri["rollback_snapshot"]["restorable"], json!(true));
 
         let res_ddc = registry
             .dispatch(
@@ -406,6 +454,9 @@ mod tests {
             .unwrap();
         assert_eq!(res_ddc["applied"], json!(true));
         assert_eq!(res_ddc["result"]["new_value"], json!(85));
+        assert_eq!(res_ddc["rollback_snapshot"]["action"], json!("display_ddc_set"));
+        assert_eq!(res_ddc["rollback_snapshot"]["restorable"], json!(true));
+        assert_eq!(display_bundle.rollback_store.len().unwrap(), 3);
 
         let ddc_rows = providers(mock)[1].query(&TableQuery::default()).unwrap();
         assert!(!ddc_rows.rows.is_empty());

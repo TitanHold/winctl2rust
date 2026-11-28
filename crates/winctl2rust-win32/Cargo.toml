@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
+publish = false
 repository.workspace = true
 description = "Native Win32 virtual SysListView32 GUI console (guap-gui-win32 / winsafe) for winctl2rust"
 

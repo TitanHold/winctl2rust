@@ -4,6 +4,7 @@ use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, TableData, TableError, TableProvider, TableQuery, TableSchema, apply_query,
 };
 use serde_json::Value;
+use winctl2rust_core::{WinctlError, WinctlResult};
 
 use crate::backend::{CtrlExportItem, DesktopBackend, format_hwnd};
 
@@ -69,6 +70,23 @@ pub struct HdItemW32 {
 pub fn decode_utf16_nul_terminated(units: &[u16]) -> String {
     let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
     String::from_utf16_lossy(&units[..end])
+}
+
+/// Safely converts a remote 32-bit WoW64 pointer address into a `u32`,
+/// returning an explicit error if the address exceeds the 32-bit address space.
+pub fn wow64_ptr_to_u32(addr: usize, label: &str) -> WinctlResult<u32> {
+    u32::try_from(addr)
+        .map_err(|_| WinctlError::InvalidInput(format!("WoW64 32-bit {label} address {addr:#x} exceeds 32-bit range")))
+}
+
+/// Safely converts a remote 32-bit WoW64 handle (`HTREEITEM`) into a `u32`,
+/// returning an explicit error if the value is negative or exceeds 32-bit range.
+pub fn wow64_handle_to_u32(handle: isize, label: &str) -> WinctlResult<u32> {
+    u32::try_from(handle).map_err(|_| {
+        WinctlError::InvalidInput(format!(
+            "WoW64 32-bit {label} handle {handle:#x} is outside valid 32-bit range"
+        ))
+    })
 }
 
 pub fn is_supported_ctrl_export_class(class_name: &str) -> bool {

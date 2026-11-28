@@ -3,13 +3,15 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError};
+use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError, RollbackSnapshot, RollbackStore};
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, TableData, TableError, TableProvider, TableQuery, TableSchema, apply_query,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use winctl2rust_core::{WinctlError, WinctlResult, dry_run_preview, validate_r4_compliance};
+use winctl2rust_core::{
+    WinctlError, WinctlResult, dry_run_preview, record_and_attach_rollback_snapshot, validate_r4_compliance,
+};
 
 use crate::backend::{
     DisplayBackend, MonitorApplyOp, MonitorConfigEntry, MonitorConfigProfile, MonitorOrientation, MonitorTopologyInfo,
@@ -285,11 +287,23 @@ struct MonitorsApplyInput {
 
 pub struct MonitorsApplyAction {
     backend: Arc<dyn DisplayBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 
 impl MonitorsApplyAction {
     pub fn new(backend: Arc<dyn DisplayBackend>) -> Self {
-        Self { backend }
+        Self::with_rollback_store(backend, Arc::new(RollbackStore::in_memory()))
+    }
+
+    pub fn with_rollback_store(backend: Arc<dyn DisplayBackend>, rollback_store: Arc<RollbackStore>) -> Self {
+        Self {
+            backend,
+            rollback_store,
+        }
+    }
+
+    pub fn rollback_store(&self) -> &Arc<RollbackStore> {
+        &self.rollback_store
     }
 }
 
@@ -468,29 +482,76 @@ impl ActionCommand for MonitorsApplyAction {
                     )));
                 }
             };
+            let prior_file = path.as_deref().map(|p| {
+                let exists = Path::new(p).exists();
+                let prior_content = if exists {
+                    fs::read_to_string(Path::new(p)).ok().filter(|s| s.len() <= 65_536)
+                } else {
+                    None
+                };
+                json!({ "path": p, "existed_before": exists, "prior_content": prior_content })
+            });
             if let Some(p) = path {
                 fs::write(Path::new(p), &serialized)
                     .map_err(|e| McpToolError::ExecutionFailed(format!("failed to write '{p}': {e}")))?;
             }
-            return Ok(json!({
-                "dry_run": false,
-                "applied": true,
-                "operation": "save_config",
-                "format": fmt_norm,
-                "path": path,
-                "profile": profile,
-                "serialized": serialized,
-            }));
+            let target_label = path.clone().unwrap_or_else(|| "save_config:stdout".to_string());
+            let restore_hint = match path {
+                Some(p) => format!("Restore or delete monitor profile file '{p}' using captured before_state"),
+                None => "In-memory serialization only; no OS or file state modified".to_string(),
+            };
+            let snapshot = RollbackSnapshot::new(
+                self.command_id(),
+                target_label,
+                json!({
+                    "operation": "save_config",
+                    "prior_file": prior_file,
+                }),
+                restore_hint,
+                true,
+            );
+            return record_and_attach_rollback_snapshot(
+                &self.rollback_store,
+                json!({
+                    "dry_run": false,
+                    "applied": true,
+                    "operation": "save_config",
+                    "format": fmt_norm,
+                    "path": path,
+                    "profile": profile,
+                    "serialized": serialized,
+                }),
+                snapshot,
+            );
         }
+
+        let before_profile = self.backend.list_monitors().ok().map(|mons| MonitorConfigProfile {
+            monitors: topology_to_config_entries(&mons),
+        });
+        let target_label = input.target.clone().unwrap_or_else(|| op_norm.clone());
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            target_label,
+            json!({
+                "operation": op_norm,
+                "profile": before_profile,
+            }),
+            "Restore prior display topology via display_monitors_apply with operation='load_config' and before_state.profile",
+            before_profile.is_some(),
+        );
 
         let res = self
             .backend
             .apply_monitor_action(&parsed_op)
             .map_err(McpToolError::from)?;
-        Ok(json!({
-            "dry_run": false,
-            "applied": true,
-            "result": res,
-        }))
+        record_and_attach_rollback_snapshot(
+            &self.rollback_store,
+            json!({
+                "dry_run": false,
+                "applied": true,
+                "result": res,
+            }),
+            snapshot,
+        )
     }
 }

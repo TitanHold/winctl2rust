@@ -1,12 +1,14 @@
 use std::sync::Arc;
 
-use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError};
+use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError, RollbackSnapshot, RollbackStore};
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, TableData, TableError, TableProvider, TableQuery, TableSchema, apply_query,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use winctl2rust_core::{WinctlError, WinctlResult, dry_run_preview, validate_r4_compliance};
+use winctl2rust_core::{
+    WinctlError, WinctlResult, dry_run_preview, record_and_attach_rollback_snapshot, validate_r4_compliance,
+};
 
 use crate::backend::{AudioBackend, ListenerOptions, PointerWheelEvent, ScreenEdgeKind, WheelCondition, WheelRule};
 
@@ -320,11 +322,50 @@ fn default_mode() -> String {
 
 pub struct WheelAction {
     backend: Arc<dyn AudioBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 
 impl WheelAction {
     pub fn new(backend: Arc<dyn AudioBackend>) -> Self {
-        Self { backend }
+        Self::with_rollback_store(backend, Arc::new(RollbackStore::in_memory()))
+    }
+
+    pub fn with_rollback_store(backend: Arc<dyn AudioBackend>, rollback_store: Arc<RollbackStore>) -> Self {
+        Self {
+            backend,
+            rollback_store,
+        }
+    }
+
+    pub fn rollback_store(&self) -> &Arc<RollbackStore> {
+        &self.rollback_store
+    }
+
+    fn capture_endpoints_before(&self, mode: &str) -> RollbackSnapshot {
+        let endpoints: Vec<Value> = self
+            .backend
+            .list_audio_items()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|item| {
+                json!({
+                    "item_id": item.item_id,
+                    "name": item.name,
+                    "volume_percent": item.volume_percent,
+                    "muted": item.muted,
+                })
+            })
+            .collect();
+        RollbackSnapshot::new(
+            self.command_id(),
+            format!("audio_wheel:{mode}"),
+            json!({
+                "mode": mode,
+                "endpoints_before": endpoints,
+            }),
+            "Restore affected audio endpoint volumes to captured before_state.endpoints_before via audio_view_control",
+            true,
+        )
     }
 }
 
@@ -400,6 +441,7 @@ impl ActionCommand for WheelAction {
                     });
                 }
 
+                let snapshot = self.capture_endpoints_before(&mode);
                 let mut applied_results = Vec::new();
                 for m in &matches {
                     let target = if m.target_device.is_empty() {
@@ -418,12 +460,16 @@ impl ActionCommand for WheelAction {
                         "muted": snap.muted,
                     }));
                 }
-                Ok(json!({
-                    "dry_run": false,
-                    "applied": !applied_results.is_empty(),
-                    "matches": matches,
-                    "applied_results": applied_results,
-                }))
+                record_and_attach_rollback_snapshot(
+                    &self.rollback_store,
+                    json!({
+                        "dry_run": false,
+                        "applied": !applied_results.is_empty(),
+                        "matches": matches,
+                        "applied_results": applied_results,
+                    }),
+                    snapshot,
+                )
             }
             "start_listener" => {
                 let opts = ListenerOptions {
@@ -442,16 +488,21 @@ impl ActionCommand for WheelAction {
                         }),
                     ));
                 }
+                let snapshot = self.capture_endpoints_before(&mode);
                 let results = self
                     .backend
                     .run_wheel_listener(&rules, &opts)
                     .map_err(McpToolError::from)?;
-                Ok(json!({
-                    "dry_run": false,
-                    "applied": !results.is_empty(),
-                    "events_handled": results.len(),
-                    "results": results,
-                }))
+                record_and_attach_rollback_snapshot(
+                    &self.rollback_store,
+                    json!({
+                        "dry_run": false,
+                        "applied": !results.is_empty(),
+                        "events_handled": results.len(),
+                        "results": results,
+                    }),
+                    snapshot,
+                )
             }
             other => Err(McpToolError::InvalidParams(format!(
                 "unsupported audio_wheel mode '{other}'"

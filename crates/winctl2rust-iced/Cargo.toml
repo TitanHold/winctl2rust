@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
+publish = false
 repository.workspace = true
 description = "Cross-platform pure-Rust Iced 0.14 GUI console (guap-gui-iced) for winctl2rust"
 

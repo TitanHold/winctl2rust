@@ -1,4 +1,4 @@
-use guap_mcp::ActionRiskLevel;
+use guap_mcp::{ActionRiskLevel, McpToolError, RollbackSnapshot, RollbackStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -97,4 +97,21 @@ pub fn dry_run_preview(command_id: &str, description: &str, planned_steps: Value
         "description": description,
         "plan": planned_steps,
     })
+}
+
+/// Records a pre-mutation [`RollbackSnapshot`] in the given [`RollbackStore`] and
+/// attaches it as `"rollback_snapshot"` to a JSON object response.
+pub fn record_and_attach_rollback_snapshot(
+    store: &RollbackStore,
+    mut response: Value,
+    snapshot: RollbackSnapshot,
+) -> Result<Value, McpToolError> {
+    let recorded = store.record(snapshot)?;
+    if let Some(obj) = response.as_object_mut() {
+        obj.insert(
+            "rollback_snapshot".to_string(),
+            serde_json::to_value(&recorded).unwrap_or(Value::Null),
+        );
+    }
+    Ok(response)
 }

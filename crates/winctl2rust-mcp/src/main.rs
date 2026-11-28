@@ -20,17 +20,17 @@ struct McpCliArgs {
     #[arg(long)]
     allow_mutating: bool,
 
+    /// Permit read-only tools and dry-run previews without applying live mutations (wins over --allow-mutating)
+    #[arg(long)]
+    dry_run_only: bool,
+
     /// Logging verbosity written strictly to stderr (error, warn, info, debug, trace)
     #[arg(long, default_value = "warn")]
     log_level: String,
 }
 
 fn policy_from_args(args: &McpCliArgs) -> PolicyMode {
-    if args.allow_mutating {
-        PolicyMode::AllowMutating
-    } else {
-        PolicyMode::ReadOnlyOnly
-    }
+    PolicyMode::from_flags(args.allow_mutating, args.dry_run_only)
 }
 
 fn main() -> anyhow::Result<()> {
@@ -56,6 +56,7 @@ mod tests {
         let default_args = McpCliArgs::try_parse_from(["winctl2rust-mcp"]).unwrap();
         assert!(!default_args.tools);
         assert!(!default_args.allow_mutating);
+        assert!(!default_args.dry_run_only);
         assert_eq!(default_args.log_level, "warn");
         assert_eq!(policy_from_args(&default_args), PolicyMode::ReadOnlyOnly);
 
@@ -64,7 +65,17 @@ mod tests {
                 .unwrap();
         assert!(mut_args.tools);
         assert!(mut_args.allow_mutating);
+        assert!(!mut_args.dry_run_only);
         assert_eq!(mut_args.log_level, "info");
         assert_eq!(policy_from_args(&mut_args), PolicyMode::AllowMutating);
+
+        let dry_args = McpCliArgs::try_parse_from(["winctl2rust-mcp", "--dry-run-only"]).unwrap();
+        assert!(dry_args.dry_run_only);
+        assert_eq!(policy_from_args(&dry_args), PolicyMode::DryRunOnly);
+
+        let both_args = McpCliArgs::try_parse_from(["winctl2rust-mcp", "--allow-mutating", "--dry-run-only"]).unwrap();
+        assert!(both_args.allow_mutating);
+        assert!(both_args.dry_run_only);
+        assert_eq!(policy_from_args(&both_args), PolicyMode::DryRunOnly);
     }
 }

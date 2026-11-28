@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use winctl2rust_core::{WinctlError, WinctlResult};
 use windows::Win32::Foundation::{
     COLORREF, E_ACCESSDENIED, E_INVALIDARG, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER,
-    ERROR_NO_MORE_ITEMS, ERROR_NOT_FOUND, ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS, GlobalFree, HANDLE, HGLOBAL, HWND,
-    LPARAM, LRESULT, MAX_PATH, RECT, RPC_E_CHANGED_MODE, SetLastError, WPARAM,
+    ERROR_NO_MORE_ITEMS, ERROR_NOT_FOUND, ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS, ERROR_TIMEOUT, GetLastError,
+    GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, MAX_PATH, RECT, RPC_E_CHANGED_MODE, SetLastError, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     DEFAULT_CHARSET, EnumFontFamiliesExW, GetDC, HDC, LOGFONTW, ReleaseDC, TEXTMETRICW,
@@ -73,7 +73,7 @@ use crate::backend::{
 use crate::clipboard::build_clipboard_entry;
 use crate::ctrl_export::{
     HdItemW32, LvItemW32, TvItemW32, WPM_CTRL_EXPORT_MARKER, decode_utf16_nul_terminated,
-    is_supported_ctrl_export_class,
+    is_supported_ctrl_export_class, wow64_handle_to_u32, wow64_ptr_to_u32,
 };
 use crate::fonts::font_entries_from_file;
 use crate::hotkeys::{common_hotkey_probe_candidates, format_probe_hotkey, scan_lnk_hotkeys_in_dir};
@@ -109,6 +109,16 @@ impl Drop for OwnedHandle {
 struct OwnedVirtualAlloc {
     process: HANDLE,
     addr: *mut c_void,
+}
+
+impl OwnedVirtualAlloc {
+    /// Disarms automatic `VirtualFreeEx` on drop.
+    ///
+    /// Called when `SendMessageTimeoutW` times out (`ERROR_TIMEOUT`) so a hung
+    /// target GUI thread cannot later dereference freed remote memory.
+    fn disarm(&mut self) {
+        self.addr = null_mut();
+    }
 }
 
 impl Drop for OwnedVirtualAlloc {
@@ -657,7 +667,13 @@ fn send_msg_timeout(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Opt
     if lres.0 != 0 { Some(res) } else { None }
 }
 
-fn read_remote_listview_text(hprocess: HANDLE, hwnd: HWND, row: i32, col: i32, wow64_32bit: bool) -> Option<String> {
+fn read_remote_listview_text(
+    hprocess: HANDLE,
+    hwnd: HWND,
+    row: i32,
+    col: i32,
+    wow64_32bit: bool,
+) -> WinctlResult<Option<String>> {
     const TEXT_CHARS: usize = 512;
     let text_bytes = TEXT_CHARS * size_of::<u16>();
     let struct_bytes = if wow64_32bit {
@@ -668,20 +684,25 @@ fn read_remote_listview_text(hprocess: HANDLE, hwnd: HWND, row: i32, col: i32, w
     let total_bytes = struct_bytes + text_bytes;
     let remote = unsafe { VirtualAllocEx(hprocess, None, total_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
     if remote.is_null() {
-        return None;
+        return Ok(None);
     }
-    let _alloc_guard = OwnedVirtualAlloc {
+    let mut alloc_guard = OwnedVirtualAlloc {
         process: hprocess,
         addr: remote,
     };
-    let remote_text = (remote as usize + struct_bytes) as usize;
+    let remote_addr = remote as usize;
+    let remote_text = remote_addr
+        .checked_add(struct_bytes)
+        .ok_or_else(|| WinctlError::InvalidInput("remote ListView buffer address overflow".to_string()))?;
 
     let write_ok = if wow64_32bit {
+        let _ = wow64_ptr_to_u32(remote_addr, "LVITEMW struct")?;
+        let psz_text = wow64_ptr_to_u32(remote_text, "LVITEMW pszText")?;
         let item = LvItemW32 {
             mask: LVIF_TEXT.0,
             i_item: row,
             i_sub_item: col,
-            psz_text: remote_text as u32,
+            psz_text,
             cch_text_max: TEXT_CHARS as i32,
             ..Default::default()
         };
@@ -716,9 +737,10 @@ fn read_remote_listview_text(hprocess: HANDLE, hwnd: HWND, row: i32, col: i32, w
         }
     };
     if !write_ok {
-        return None;
+        return Ok(None);
     }
 
+    unsafe { SetLastError(ERROR_SUCCESS) };
     let mut msg_res = 0usize;
     let ok = unsafe {
         SendMessageTimeoutW(
@@ -731,8 +753,15 @@ fn read_remote_listview_text(hprocess: HANDLE, hwnd: HWND, row: i32, col: i32, w
             Some(&mut msg_res),
         )
     };
-    if ok.0 == 0 || msg_res == 0 {
-        return None;
+    if ok.0 == 0 {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_TIMEOUT || err == ERROR_SUCCESS {
+            alloc_guard.disarm();
+        }
+        return Ok(None);
+    }
+    if msg_res == 0 {
+        return Ok(None);
     }
 
     let mut local_buf = vec![0u16; TEXT_CHARS];
@@ -747,12 +776,12 @@ fn read_remote_listview_text(hprocess: HANDLE, hwnd: HWND, row: i32, col: i32, w
     }
     .is_err()
     {
-        return None;
+        return Ok(None);
     }
-    Some(decode_utf16_nul_terminated(&local_buf))
+    Ok(Some(decode_utf16_nul_terminated(&local_buf)))
 }
 
-fn read_remote_header_text(hprocess: HANDLE, header_hwnd: HWND, col: usize, wow64_32bit: bool) -> String {
+fn read_remote_header_text(hprocess: HANDLE, header_hwnd: HWND, col: usize, wow64_32bit: bool) -> WinctlResult<String> {
     const TEXT_CHARS: usize = 256;
     let text_bytes = TEXT_CHARS * size_of::<u16>();
     let struct_bytes = if wow64_32bit {
@@ -770,18 +799,23 @@ fn read_remote_header_text(hprocess: HANDLE, header_hwnd: HWND, col: usize, wow6
         )
     };
     if remote.is_null() {
-        return format!("Col{col}");
+        return Ok(format!("Col{col}"));
     }
-    let _alloc_guard = OwnedVirtualAlloc {
+    let mut alloc_guard = OwnedVirtualAlloc {
         process: hprocess,
         addr: remote,
     };
-    let remote_text = remote as usize + struct_bytes;
+    let remote_addr = remote as usize;
+    let remote_text = remote_addr
+        .checked_add(struct_bytes)
+        .ok_or_else(|| WinctlError::InvalidInput("remote Header buffer address overflow".to_string()))?;
 
     let write_ok = if wow64_32bit {
+        let _ = wow64_ptr_to_u32(remote_addr, "HDITEMW struct")?;
+        let psz_text = wow64_ptr_to_u32(remote_text, "HDITEMW pszText")?;
         let item = HdItemW32 {
             mask: HDI_TEXT.0,
-            psz_text: remote_text as u32,
+            psz_text,
             cch_text_max: TEXT_CHARS as i32,
             ..Default::default()
         };
@@ -814,9 +848,10 @@ fn read_remote_header_text(hprocess: HANDLE, header_hwnd: HWND, col: usize, wow6
         }
     };
     if !write_ok {
-        return format!("Col{col}");
+        return Ok(format!("Col{col}"));
     }
 
+    unsafe { SetLastError(ERROR_SUCCESS) };
     let mut msg_res = 0usize;
     let ok = unsafe {
         SendMessageTimeoutW(
@@ -829,8 +864,15 @@ fn read_remote_header_text(hprocess: HANDLE, header_hwnd: HWND, col: usize, wow6
             Some(&mut msg_res),
         )
     };
-    if ok.0 == 0 || msg_res == 0 {
-        return format!("Col{col}");
+    if ok.0 == 0 {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_TIMEOUT || err == ERROR_SUCCESS {
+            alloc_guard.disarm();
+        }
+        return Ok(format!("Col{col}"));
+    }
+    if msg_res == 0 {
+        return Ok(format!("Col{col}"));
     }
 
     let mut local_buf = vec![0u16; TEXT_CHARS];
@@ -845,15 +887,20 @@ fn read_remote_header_text(hprocess: HANDLE, header_hwnd: HWND, col: usize, wow6
     }
     .is_err()
     {
-        return format!("Col{col}");
+        return Ok(format!("Col{col}"));
     }
     let s = decode_utf16_nul_terminated(&local_buf);
-    if s.is_empty() { format!("Col{col}") } else { s }
+    Ok(if s.is_empty() { format!("Col{col}") } else { s })
 }
 
-fn read_remote_treeview_text(hprocess: HANDLE, hwnd: HWND, hitem: isize, wow64_32bit: bool) -> Option<String> {
+fn read_remote_treeview_text(
+    hprocess: HANDLE,
+    hwnd: HWND,
+    hitem: isize,
+    wow64_32bit: bool,
+) -> WinctlResult<Option<String>> {
     if std::hint::black_box(WPM_CTRL_EXPORT_MARKER[0]) == 0 {
-        return None;
+        return Ok(None);
     }
     const TEXT_CHARS: usize = 512;
     let text_bytes = TEXT_CHARS * size_of::<u16>();
@@ -872,19 +919,25 @@ fn read_remote_treeview_text(hprocess: HANDLE, hwnd: HWND, hitem: isize, wow64_3
         )
     };
     if remote.is_null() {
-        return None;
+        return Ok(None);
     }
-    let _alloc_guard = OwnedVirtualAlloc {
+    let mut alloc_guard = OwnedVirtualAlloc {
         process: hprocess,
         addr: remote,
     };
-    let remote_text = remote as usize + struct_bytes;
+    let remote_addr = remote as usize;
+    let remote_text = remote_addr
+        .checked_add(struct_bytes)
+        .ok_or_else(|| WinctlError::InvalidInput("remote TreeView buffer address overflow".to_string()))?;
 
     let write_ok = if wow64_32bit {
+        let _ = wow64_ptr_to_u32(remote_addr, "TVITEMW struct")?;
+        let h_item = wow64_handle_to_u32(hitem, "TVITEMW hItem")?;
+        let psz_text = wow64_ptr_to_u32(remote_text, "TVITEMW pszText")?;
         let item = TvItemW32 {
             mask: TVIF_TEXT.0,
-            h_item: hitem as u32,
-            psz_text: remote_text as u32,
+            h_item,
+            psz_text,
             cch_text_max: TEXT_CHARS as i32,
             ..Default::default()
         };
@@ -918,9 +971,10 @@ fn read_remote_treeview_text(hprocess: HANDLE, hwnd: HWND, hitem: isize, wow64_3
         }
     };
     if !write_ok {
-        return None;
+        return Ok(None);
     }
 
+    unsafe { SetLastError(ERROR_SUCCESS) };
     let mut msg_res = 0usize;
     let ok = unsafe {
         SendMessageTimeoutW(
@@ -933,8 +987,15 @@ fn read_remote_treeview_text(hprocess: HANDLE, hwnd: HWND, hitem: isize, wow64_3
             Some(&mut msg_res),
         )
     };
-    if ok.0 == 0 || msg_res == 0 {
-        return None;
+    if ok.0 == 0 {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_TIMEOUT || err == ERROR_SUCCESS {
+            alloc_guard.disarm();
+        }
+        return Ok(None);
+    }
+    if msg_res == 0 {
+        return Ok(None);
     }
 
     let mut local_buf = vec![0u16; TEXT_CHARS];
@@ -949,9 +1010,9 @@ fn read_remote_treeview_text(hprocess: HANDLE, hwnd: HWND, hitem: isize, wow64_3
     }
     .is_err()
     {
-        return None;
+        return Ok(None);
     }
-    Some(decode_utf16_nul_terminated(&local_buf))
+    Ok(Some(decode_utf16_nul_terminated(&local_buf)))
 }
 
 unsafe extern "system" fn clipboard_listener_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -1404,7 +1465,9 @@ impl DesktopBackend for Win32DesktopBackend {
                             .unwrap_or(1)
                             .clamp(1, 32);
                         let titles: Vec<String> = (0..count)
-                            .map(|c| read_remote_header_text(hproc, hdr_hwnd, c, wow64))
+                            .map(|c| {
+                                read_remote_header_text(hproc, hdr_hwnd, c, wow64).unwrap_or_else(|_| format!("Col{c}"))
+                            })
                             .collect();
                         (count, titles)
                     } else {
@@ -1413,7 +1476,7 @@ impl DesktopBackend for Win32DesktopBackend {
 
                     for r in 0..item_count {
                         for (c, title) in col_titles.iter().enumerate().take(col_count) {
-                            if let Some(text) = read_remote_listview_text(hproc, hwnd, r as i32, c as i32, wow64)
+                            if let Ok(Some(text)) = read_remote_listview_text(hproc, hwnd, r as i32, c as i32, wow64)
                                 && !text.is_empty()
                             {
                                 out.push(CtrlExportItem {
@@ -1456,7 +1519,7 @@ impl DesktopBackend for Win32DesktopBackend {
                         if (row_idx as usize) >= MAX_CTRL_EXPORT_ITEMS_PER_CONTROL {
                             break;
                         }
-                        if let Some(text) = read_remote_treeview_text(hproc, hwnd, hitem, wow64)
+                        if let Ok(Some(text)) = read_remote_treeview_text(hproc, hwnd, hitem, wow64)
                             && !text.is_empty()
                         {
                             out.push(CtrlExportItem {

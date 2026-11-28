@@ -90,6 +90,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub dry_run: bool,
 
+    /// Permit read-only tools and dry-run previews without applying live mutations (wins over --allow-mutating)
+    #[arg(long, global = true)]
+    pub dry_run_only: bool,
+
     /// Permit mutating and privileged-mutating commands (must be paired with --confirm-destructive)
     #[arg(long, global = true)]
     pub allow_mutating: bool,
@@ -132,10 +136,14 @@ pub struct Cli {
 
 impl Cli {
     pub fn execution_options(&self) -> ExecutionOptions {
-        ExecutionOptions {
-            dry_run: self.dry_run,
-            allow_mutating: self.allow_mutating,
-            confirm_destructive: self.confirm_destructive,
+        if self.dry_run_only {
+            ExecutionOptions::dry_run_only()
+        } else {
+            ExecutionOptions {
+                dry_run: self.dry_run,
+                allow_mutating: self.allow_mutating,
+                confirm_destructive: self.confirm_destructive,
+            }
         }
     }
 
@@ -688,7 +696,7 @@ pub fn run_cli_with_bundle(cli: &Cli, bundle: &ToolBundle) -> Result<()> {
             DesktopSubcommand::Webcam(args) => handle_desktop_webcam(cli, bundle, args),
         },
         Commands::Export(args) => handle_export(cli, bundle, args),
-        Commands::Mcp(args) => handle_mcp(bundle, args),
+        Commands::Mcp(args) => handle_mcp(cli, bundle, args),
         Commands::Gui(args) => handle_gui(args),
         Commands::Catalog(args) => handle_catalog(cli, args),
     }
@@ -1375,12 +1383,14 @@ fn handle_export(cli: &Cli, bundle: &ToolBundle, args: &ExportArgs) -> Result<()
     Ok(())
 }
 
-fn handle_mcp(bundle: &ToolBundle, args: &McpArgs) -> Result<()> {
-    let policy = if args.allow_mutating {
-        PolicyMode::AllowMutating
-    } else {
-        PolicyMode::ReadOnlyOnly
-    };
+/// Resolves the effective MCP [`PolicyMode`] from both global [`Cli`] flags and
+/// subcommand-level [`McpArgs`] flags via [`PolicyMode::from_flags`].
+pub fn resolve_mcp_policy(cli: &Cli, args: &McpArgs) -> PolicyMode {
+    PolicyMode::from_flags(cli.allow_mutating || args.allow_mutating, cli.dry_run_only)
+}
+
+fn handle_mcp(cli: &Cli, bundle: &ToolBundle, args: &McpArgs) -> Result<()> {
+    let policy = resolve_mcp_policy(cli, args);
     let registry = build_registry_from_bundle(policy, bundle);
     if args.tools {
         let tools = registry.list_tools();
@@ -1588,13 +1598,14 @@ fn execute_cli_action(
         .ok_or_else(|| anyhow!("unknown ActionCommand '{command_id}'"))?;
     let effective_risk = risk_override.unwrap_or_else(|| action.risk_level());
     let exec_opts = cli.execution_options();
+    let effective_dry_run = exec_opts.dry_run;
 
     if let Err(err) = exec_opts.validate_action(command_id, effective_risk) {
         if let Some(ref custody_path) = cli.custody {
             let rec = record_action_audit(
                 command_id,
                 effective_risk,
-                cli.dry_run,
+                effective_dry_run,
                 false,
                 err.to_string(),
                 &payload,
@@ -1604,7 +1615,7 @@ fn execute_cli_action(
         return Err(anyhow!(err));
     }
 
-    let exec_res = action.execute(&payload, cli.dry_run).map_err(|e| anyhow!("{e}"));
+    let exec_res = action.execute(&payload, effective_dry_run).map_err(|e| anyhow!("{e}"));
 
     match exec_res {
         Ok(value) => {
@@ -1612,7 +1623,7 @@ fn execute_cli_action(
                 let rec = record_action_audit(
                     command_id,
                     effective_risk,
-                    cli.dry_run,
+                    effective_dry_run,
                     true,
                     "executed via winctl2rust CLI",
                     &payload,
@@ -1632,7 +1643,7 @@ fn execute_cli_action(
                 let rec = record_action_audit(
                     command_id,
                     effective_risk,
-                    cli.dry_run,
+                    effective_dry_run,
                     false,
                     err.to_string(),
                     &payload,

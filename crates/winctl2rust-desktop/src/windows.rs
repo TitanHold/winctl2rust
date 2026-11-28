@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
-use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError};
+use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError, RollbackSnapshot, RollbackStore};
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, TableData, TableError, TableProvider, TableQuery, TableSchema, apply_query,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use winctl2rust_core::{dry_run_preview, validate_r4_compliance};
+use winctl2rust_core::{dry_run_preview, record_and_attach_rollback_snapshot, validate_r4_compliance};
 
 use crate::backend::{DesktopBackend, TopWindowInfo, WindowListerOp, format_hwnd, parse_hwnd};
 
@@ -103,11 +103,23 @@ struct WindowsControlInput {
 
 pub struct WindowsControlAction {
     backend: Arc<dyn DesktopBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 
 impl WindowsControlAction {
     pub fn new(backend: Arc<dyn DesktopBackend>) -> Self {
-        Self { backend }
+        Self::with_rollback_store(backend, Arc::new(RollbackStore::in_memory()))
+    }
+
+    pub fn with_rollback_store(backend: Arc<dyn DesktopBackend>, rollback_store: Arc<RollbackStore>) -> Self {
+        Self {
+            backend,
+            rollback_store,
+        }
+    }
+
+    pub fn rollback_store(&self) -> &Arc<RollbackStore> {
+        &self.rollback_store
     }
 }
 
@@ -175,14 +187,41 @@ impl ActionCommand for WindowsControlAction {
             ));
         }
 
+        let before_window = self
+            .backend
+            .list_top_windows()
+            .ok()
+            .and_then(|list| list.into_iter().find(|w| w.hwnd == hwnd));
+        let restorable = !matches!(parsed_op, WindowListerOp::Close);
+        let hwnd_hex = format_hwnd(hwnd);
+        let restore_hint = if restorable {
+            format!("Restore window {hwnd_hex} placement from before_state.window via desktop_windows_control")
+        } else {
+            format!("Closing top-level window {hwnd_hex} is irreversible; relaunch owning process if needed")
+        };
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            hwnd_hex,
+            json!({
+                "operation": op_norm,
+                "window": before_window,
+            }),
+            restore_hint,
+            restorable,
+        );
+
         let res = self
             .backend
             .control_top_window(hwnd, &parsed_op)
             .map_err(McpToolError::from)?;
-        Ok(json!({
-            "dry_run": false,
-            "applied": true,
-            "result": res,
-        }))
+        record_and_attach_rollback_snapshot(
+            &self.rollback_store,
+            json!({
+                "dry_run": false,
+                "applied": true,
+                "result": res,
+            }),
+            snapshot,
+        )
     }
 }

@@ -1,13 +1,15 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError};
+use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError, RollbackSnapshot, RollbackStore};
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, TableData, TableError, TableProvider, TableQuery, TableSchema, apply_query,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use winctl2rust_core::{WinctlError, WinctlResult, dry_run_preview, validate_r4_compliance};
+use winctl2rust_core::{
+    WinctlError, WinctlResult, dry_run_preview, record_and_attach_rollback_snapshot, validate_r4_compliance,
+};
 
 use crate::backend::{DdcSetVcpRequest, DisplayBackend};
 
@@ -328,61 +330,80 @@ pub fn parse_capabilities_string(raw: &str) -> WinctlResult<ParsedDdcCapabilitie
     Ok(caps)
 }
 
+const MAX_CAP_NESTING_DEPTH: usize = 64;
+
 fn parse_cap_tokens(input: &str) -> WinctlResult<Vec<CapNode>> {
     let mut stack: Vec<(Option<String>, Vec<CapNode>)> = vec![(None, Vec::new())];
     let mut word = String::new();
-    let chars: Vec<char> = input.chars().collect();
-    let mut i = 0usize;
 
-    while i < chars.len() {
-        let ch = chars[i];
+    for ch in input.chars() {
         match ch {
             '(' => {
+                if stack.len() > MAX_CAP_NESTING_DEPTH {
+                    return Err(WinctlError::ParseError(format!(
+                        "DDC/CI capabilities string exceeds maximum nesting depth ({MAX_CAP_NESTING_DEPTH})"
+                    )));
+                }
                 let tag = std::mem::take(&mut word).trim().to_string();
                 stack.push((if tag.is_empty() { None } else { Some(tag) }, Vec::new()));
             }
             ')' => {
-                if !word.trim().is_empty() {
-                    let atom = std::mem::take(&mut word).trim().to_string();
-                    if let Some((_, children)) = stack.last_mut() {
-                        children.push(CapNode::Atom(atom));
-                    }
-                } else {
-                    word.clear();
+                let trimmed = word.trim();
+                if !trimmed.is_empty() {
+                    let atom = trimmed.to_string();
+                    let (_, children) = stack.last_mut().ok_or_else(|| {
+                        WinctlError::ParseError("internal parser stack underflow in DDC/CI capabilities".to_string())
+                    })?;
+                    children.push(CapNode::Atom(atom));
                 }
+                word.clear();
                 if stack.len() <= 1 {
                     return Err(WinctlError::ParseError(
                         "unmatched ')' in DDC/CI capabilities string".to_string(),
                     ));
                 }
-                let (tag_opt, children) = stack.pop().unwrap();
+                let (tag_opt, children) = stack.pop().ok_or_else(|| {
+                    WinctlError::ParseError("unmatched ')' in DDC/CI capabilities string".to_string())
+                })?;
                 let node = CapNode::Group(tag_opt.unwrap_or_default(), children);
-                stack.last_mut().unwrap().1.push(node);
+                let (_, parent_children) = stack.last_mut().ok_or_else(|| {
+                    WinctlError::ParseError("unmatched ')' in DDC/CI capabilities string".to_string())
+                })?;
+                parent_children.push(node);
             }
             c if c.is_whitespace() => {
-                if !word.trim().is_empty() {
-                    let atom = std::mem::take(&mut word).trim().to_string();
-                    stack.last_mut().unwrap().1.push(CapNode::Atom(atom));
-                } else {
-                    word.clear();
+                let trimmed = word.trim();
+                if !trimmed.is_empty() {
+                    let atom = trimmed.to_string();
+                    let (_, children) = stack.last_mut().ok_or_else(|| {
+                        WinctlError::ParseError("internal parser stack underflow in DDC/CI capabilities".to_string())
+                    })?;
+                    children.push(CapNode::Atom(atom));
                 }
+                word.clear();
             }
             other => {
                 word.push(other);
             }
         }
-        i += 1;
     }
 
-    if !word.trim().is_empty() {
-        stack.last_mut().unwrap().1.push(CapNode::Atom(word.trim().to_string()));
+    let trimmed = word.trim();
+    if !trimmed.is_empty() {
+        let (_, children) = stack.last_mut().ok_or_else(|| {
+            WinctlError::ParseError("internal parser stack underflow in DDC/CI capabilities".to_string())
+        })?;
+        children.push(CapNode::Atom(trimmed.to_string()));
     }
     if stack.len() != 1 {
         return Err(WinctlError::ParseError(
             "unclosed '(' in DDC/CI capabilities string".to_string(),
         ));
     }
-    Ok(stack.pop().unwrap().1)
+    let (_, root) = stack
+        .pop()
+        .ok_or_else(|| WinctlError::ParseError("empty parser stack in DDC/CI capabilities string".to_string()))?;
+    Ok(root)
 }
 
 fn collect_atoms_text(nodes: &[CapNode]) -> String {
@@ -578,11 +599,23 @@ struct DdcSetVcpInput {
 
 pub struct DdcSetVcpAction {
     backend: Arc<dyn DisplayBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 
 impl DdcSetVcpAction {
     pub fn new(backend: Arc<dyn DisplayBackend>) -> Self {
-        Self { backend }
+        Self::with_rollback_store(backend, Arc::new(RollbackStore::in_memory()))
+    }
+
+    pub fn with_rollback_store(backend: Arc<dyn DisplayBackend>, rollback_store: Arc<RollbackStore>) -> Self {
+        Self {
+            backend,
+            rollback_store,
+        }
+    }
+
+    pub fn rollback_store(&self) -> &Arc<RollbackStore> {
+        &self.rollback_store
     }
 }
 
@@ -651,12 +684,14 @@ impl ActionCommand for DdcSetVcpAction {
             ))));
         }
 
+        let mut prior_vcp_value: Option<u32> = None;
         if let Ok(snaps) = self.backend.query_ddc_vcp(Some(&input.monitor))
             && let Some(entry) = snaps
                 .iter()
                 .flat_map(|s| s.vcp_readings.iter())
                 .find(|r| r.vcp_code == vcp_code)
         {
+            prior_vcp_value = Some(entry.current_value);
             if entry.read_only {
                 return Err(McpToolError::from(WinctlError::InvalidInput(format!(
                     "VCP code {vcp_code:#04X} ({}) is read-only",
@@ -699,10 +734,38 @@ impl ActionCommand for DdcSetVcpAction {
             value: input.value,
         };
         let res = self.backend.set_ddc_vcp(&req).map_err(McpToolError::from)?;
-        Ok(json!({
-            "dry_run": false,
-            "applied": true,
-            "result": res,
-        }))
+        let prev_val = res.previous_value.or(prior_vcp_value);
+        let restore_hint = match prev_val {
+            Some(prev) => format!(
+                "Restore DDC/CI VCP 0x{:02X} ({}) on '{}' to previous value {prev} via display_ddc_set",
+                res.vcp_code, res.vcp_name, res.monitor_name
+            ),
+            None => format!(
+                "Previous value of DDC/CI VCP 0x{:02X} on '{}' was unreadable (write-only); restore manually",
+                res.vcp_code, res.monitor_name
+            ),
+        };
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            format!("{}:0x{:02X}", res.monitor_name, res.vcp_code),
+            json!({
+                "monitor_id": res.monitor_id,
+                "monitor_name": res.monitor_name,
+                "vcp_code": format!("0x{:02X}", res.vcp_code),
+                "vcp_name": res.vcp_name,
+                "previous_value": prev_val,
+            }),
+            restore_hint,
+            prev_val.is_some(),
+        );
+        record_and_attach_rollback_snapshot(
+            &self.rollback_store,
+            json!({
+                "dry_run": false,
+                "applied": true,
+                "result": res,
+            }),
+            snapshot,
+        )
     }
 }

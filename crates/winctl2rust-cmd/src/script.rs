@@ -3,13 +3,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError};
+use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError, RollbackSnapshot, RollbackStore};
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, TableData, TableError, TableProvider, TableQuery, TableSchema, apply_query,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use winctl2rust_core::{WinctlError, WinctlResult, dry_run_preview, validate_r4_compliance};
+use winctl2rust_core::{
+    WinctlError, WinctlResult, dry_run_preview, record_and_attach_rollback_snapshot, validate_r4_compliance,
+};
 
 use crate::backend::CmdBackend;
 use crate::run::WindowState;
@@ -519,6 +521,7 @@ fn parse_command_tokens(tokens: &[String]) -> WinctlResult<ScriptCommand> {
                     "shortcut requires <target> <folder> <title>".to_string(),
                 ));
             }
+            validate_shortcut_title(&args[2])?;
             let icon_idx = args
                 .get(6)
                 .map(|s| s.trim())
@@ -759,6 +762,29 @@ fn parse_command_tokens(tokens: &[String]) -> WinctlResult<ScriptCommand> {
         }
         other => Err(WinctlError::ParseError(format!("unsupported script verb '{other}'"))),
     }
+}
+
+/// Validates a `ScriptCommand::Shortcut` title to prevent directory traversal,
+/// alternate data stream injection, or invalid filename characters escaping the
+/// target Start Menu / Desktop folder.
+pub fn validate_shortcut_title(title: &str) -> WinctlResult<&str> {
+    if title.contains('\0') || title.chars().any(char::is_control) {
+        return Err(WinctlError::InvalidInput(
+            "shortcut title must not contain NUL or control characters".to_string(),
+        ));
+    }
+    let trimmed = title.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return Err(WinctlError::InvalidInput(
+            "shortcut title must be a non-empty filename without '.' or '..'".to_string(),
+        ));
+    }
+    if title.contains('\\') || title.contains('/') || title.contains("..") || title.contains(':') {
+        return Err(WinctlError::InvalidInput(format!(
+            "shortcut title '{title}' must not contain path separators ('\\', '/'), '..', or ':'"
+        )));
+    }
+    Ok(trimmed)
 }
 
 fn validate_registry_key_hive(full: &str) -> WinctlResult<()> {
@@ -1041,11 +1067,23 @@ impl ActionCommand for ScriptParseAction {
 
 pub struct ScriptAction {
     backend: Arc<dyn CmdBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 
 impl ScriptAction {
     pub fn new(backend: Arc<dyn CmdBackend>) -> Self {
-        Self { backend }
+        Self::with_rollback_store(backend, Arc::new(RollbackStore::in_memory()))
+    }
+
+    pub fn with_rollback_store(backend: Arc<dyn CmdBackend>, rollback_store: Arc<RollbackStore>) -> Self {
+        Self {
+            backend,
+            rollback_store,
+        }
+    }
+
+    pub fn rollback_store(&self) -> &Arc<RollbackStore> {
+        &self.rollback_store
     }
 }
 
@@ -1100,18 +1138,90 @@ impl ActionCommand for ScriptAction {
             ));
         }
 
+        let mut step_before = Vec::with_capacity(parsed.len());
+        let mut all_restorable = true;
+        for step in &parsed {
+            let before = match &step.command {
+                ScriptCommand::IniFile { file, section, key, .. } => {
+                    let existed = file.exists();
+                    let prior_content = if existed {
+                        fs::read_to_string(file).ok().filter(|s| s.len() <= 65_536)
+                    } else {
+                        None
+                    };
+                    json!({
+                        "line_no": step.line_no,
+                        "verb": "inifile",
+                        "file": file,
+                        "section": section,
+                        "key": key,
+                        "existed_before": existed,
+                        "prior_content": prior_content,
+                    })
+                }
+                ScriptCommand::Shortcut { folder, title, .. } => {
+                    let mut lnk_path = PathBuf::from(folder);
+                    lnk_path.push(format!("{title}.lnk"));
+                    json!({
+                        "line_no": step.line_no,
+                        "verb": "shortcut",
+                        "lnk_path": lnk_path,
+                        "existed_before": lnk_path.exists(),
+                    })
+                }
+                cmd => {
+                    all_restorable = false;
+                    json!({
+                        "line_no": step.line_no,
+                        "verb": cmd.verb_name(),
+                        "target": cmd.target_summary(),
+                        "risk": cmd.risk_label(),
+                    })
+                }
+            };
+            step_before.push(before);
+        }
+        let target_label = if parsed.len() == 1 {
+            format!(
+                "{}:{}",
+                parsed[0].command.verb_name(),
+                parsed[0].command.target_summary()
+            )
+        } else {
+            format!("script:{} steps", parsed.len())
+        };
+        let restore_hint = if all_restorable {
+            "Restore prior INI contents or remove created .lnk shortcut from captured before_state".to_string()
+        } else {
+            "Script includes non-reversible system/process actions; review before_state.steps and reverse manually where applicable".to_string()
+        };
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            target_label,
+            json!({
+                "step_count": parsed.len(),
+                "steps": step_before,
+            }),
+            restore_hint,
+            all_restorable,
+        );
+
         let mut results = Vec::with_capacity(parsed.len());
         for step in &parsed {
             let res = self.backend.execute_script(&step.command).map_err(McpToolError::from)?;
             results.push(res);
         }
 
-        Ok(json!({
-            "dry_run": false,
-            "applied": true,
-            "steps_executed": results.len(),
-            "results": results,
-        }))
+        record_and_attach_rollback_snapshot(
+            &self.rollback_store,
+            json!({
+                "dry_run": false,
+                "applied": true,
+                "steps_executed": results.len(),
+                "results": results,
+            }),
+            snapshot,
+        )
     }
 }
 

@@ -80,6 +80,8 @@ fn unsupported_desktop_backend_and_r4_validation_work_without_test_support() {
 
 #[test]
 fn ctrl_export_wow64_struct_sizes_and_utf16_helper_match_win32_abi() {
+    use winctl2rust_desktop::ctrl_export::{wow64_handle_to_u32, wow64_ptr_to_u32};
+
     assert_eq!(std::mem::size_of::<LvItemW32>(), 60);
     assert_eq!(std::mem::size_of::<TvItemW32>(), 40);
     assert_eq!(std::mem::size_of::<HdItemW32>(), 48);
@@ -87,6 +89,53 @@ fn ctrl_export_wow64_struct_sizes_and_utf16_helper_match_win32_abi() {
         decode_utf16_nul_terminated(&[b'O' as u16, b'K' as u16, 0, b'X' as u16]),
         "OK"
     );
+
+    // P2-27: checked u32::try_from WoW64 pointer/handle conversion
+    assert_eq!(wow64_ptr_to_u32(0x7FFF_0000, "pszText").unwrap(), 0x7FFF_0000);
+    assert_eq!(wow64_handle_to_u32(0x0012_3456, "hItem").unwrap(), 0x0012_3456);
+    assert!(matches!(
+        wow64_handle_to_u32(-1, "hItem"),
+        Err(WinctlError::InvalidInput(_))
+    ));
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert!(matches!(
+            wow64_ptr_to_u32(0x1_0000_0000usize, "pszText"),
+            Err(WinctlError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            wow64_handle_to_u32(0x1_0000_0000isize, "hItem"),
+            Err(WinctlError::InvalidInput(_))
+        ));
+    }
+}
+
+#[test]
+fn clip_hist_rejects_missing_params_and_oversized_entry_ids_without_panicking() {
+    use winctl2rust_desktop::clip_hist::decode_hex;
+
+    let unsup: Arc<dyn DesktopBackend> = Arc::new(UnsupportedDesktopBackend);
+    let clip_act = ClipHistControlAction::new(unsup);
+
+    for bad_args in [
+        json!({ "operation": "restore" }),
+        json!({ "operation": "restore", "entry_id": 0 }),
+        json!({ "operation": "delete" }),
+        json!({ "operation": "export_json" }),
+        json!({ "operation": "import_json" }),
+    ] {
+        let err = clip_act.execute(&bad_args, false).unwrap_err();
+        assert_eq!(JsonRpcError::from(err).code, JsonRpcError::INVALID_PARAMS);
+    }
+
+    let archive = ClipboardArchive::open_in_memory().unwrap();
+    assert!(matches!(archive.get_entry(u64::MAX), Err(WinctlError::InvalidInput(_))));
+    assert!(matches!(
+        archive.delete_entry(u64::MAX),
+        Err(WinctlError::InvalidInput(_))
+    ));
+    assert!(matches!(decode_hex("abc"), Err(WinctlError::ParseError(_))));
+    assert!(matches!(decode_hex("zzzz"), Err(WinctlError::ParseError(_))));
 }
 
 #[test]

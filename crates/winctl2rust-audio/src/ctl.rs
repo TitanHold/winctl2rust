@@ -2,13 +2,15 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError};
+use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError, RollbackSnapshot, RollbackStore};
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, TableData, TableError, TableProvider, TableQuery, TableSchema, apply_query,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use winctl2rust_core::{WinctlError, WinctlResult, dry_run_preview, validate_r4_compliance};
+use winctl2rust_core::{
+    WinctlError, WinctlResult, dry_run_preview, record_and_attach_rollback_snapshot, validate_r4_compliance,
+};
 
 use crate::backend::{AudioBackend, DefaultRole, MuteAction, resolve_audio_target};
 
@@ -510,6 +512,7 @@ pub fn execute_ctl(
         "name": item.name,
         "volume_percent": item.volume_percent,
         "volume_db": item.volume_db,
+        "channel_volumes": item.channel_volumes,
         "muted": item.muted,
         "state": item.state,
         "default_roles": item.default_roles,
@@ -676,11 +679,23 @@ impl TableProvider for AudioCtlStatusTableProvider {
 
 pub struct AudioCtlAction {
     backend: Arc<dyn AudioBackend>,
+    rollback_store: Arc<RollbackStore>,
 }
 
 impl AudioCtlAction {
     pub fn new(backend: Arc<dyn AudioBackend>) -> Self {
-        Self { backend }
+        Self::with_rollback_store(backend, Arc::new(RollbackStore::in_memory()))
+    }
+
+    pub fn with_rollback_store(backend: Arc<dyn AudioBackend>, rollback_store: Arc<RollbackStore>) -> Self {
+        Self {
+            backend,
+            rollback_store,
+        }
+    }
+
+    pub fn rollback_store(&self) -> &Arc<RollbackStore> {
+        &self.rollback_store
     }
 }
 
@@ -760,10 +775,28 @@ impl ActionCommand for AudioCtlAction {
         }
 
         let res = execute_ctl(self.backend.as_ref(), &parsed).map_err(McpToolError::from)?;
-        Ok(json!({
+        let response = json!({
             "dry_run": false,
             "applied": res.applied,
             "result": res,
-        }))
+        });
+        if res.applied {
+            let snapshot = RollbackSnapshot::new(
+                self.command_id(),
+                res.target.clone(),
+                json!({
+                    "verb": res.command,
+                    "previous_state": res.previous_state,
+                }),
+                format!(
+                    "Restore audio target '{}' to captured before_state.previous_state via audio_ctl or audio_view_control",
+                    res.target
+                ),
+                true,
+            );
+            record_and_attach_rollback_snapshot(&self.rollback_store, response, snapshot)
+        } else {
+            Ok(response)
+        }
     }
 }

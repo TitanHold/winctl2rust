@@ -667,3 +667,68 @@ fn r4_compliance_enforced_on_working_dir_env_overrides_and_task_name() {
     };
     assert!(matches!(bad_atnow_wd.validate(), Err(WinctlError::PolicyDenied(_))));
 }
+
+#[test]
+fn shortcut_title_rejects_path_traversal_separators_colons_nul_and_controls() {
+    use winctl2rust_cmd::script::validate_shortcut_title;
+
+    assert_eq!(validate_shortcut_title("My Notepad").unwrap(), "My Notepad");
+    assert_eq!(validate_shortcut_title("App v1.2").unwrap(), "App v1.2");
+
+    let vars = ScriptVars::new();
+    for bad_title in [
+        "",
+        "   ",
+        ".",
+        "..",
+        "..\\Startup\\evil",
+        "../evil",
+        "sub\\link",
+        "sub/link",
+        "foo..bar",
+        "C:evil",
+        "link:stream",
+        "bad\0title",
+        "bad\ntitle",
+        "bad\rtitle",
+        "bad\x1btitle",
+    ] {
+        assert!(
+            matches!(validate_shortcut_title(bad_title), Err(WinctlError::InvalidInput(_))),
+            "expected InvalidInput for shortcut title {bad_title:?}"
+        );
+        // Script parser must reject single-line traversal/separator/colon/control titles too
+        if !bad_title.contains('\n') && !bad_title.contains('\r') {
+            let escaped = bad_title.replace('\\', "\\\\").replace('"', "\\\"");
+            let line = format!("shortcut app.exe C:\\Temp \"{escaped}\"");
+            assert!(
+                parse_script(&line, &vars).is_err(),
+                "expected parse_script rejection for title {bad_title:?}"
+            );
+        }
+        // Direct backend execution must also reject bypassing the parser
+        let mock = winctl2rust_cmd::MockCmdBackend::with_sample_data();
+        let cmd = ScriptCommand::Shortcut {
+            target: "notepad.exe".to_string(),
+            folder: "C:\\Temp".to_string(),
+            title: bad_title.to_string(),
+            args: None,
+            working_dir: None,
+            icon_file: None,
+            icon_idx: None,
+            show_cmd: WindowState::Normal,
+            hotkey: None,
+            description: None,
+        };
+        assert!(
+            matches!(mock.execute_script(&cmd), Err(WinctlError::InvalidInput(_))),
+            "expected direct execute_script rejection for title {bad_title:?}"
+        );
+    }
+}
+
+#[test]
+fn atnow_action_declares_privileged_mutating_risk_level() {
+    let action = AtNowAction::new(Arc::new(IntegrationBackend::default()));
+    assert_eq!(action.risk_level(), guap_mcp::ActionRiskLevel::PrivilegedMutating);
+}
