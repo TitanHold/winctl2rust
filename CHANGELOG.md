@@ -3,12 +3,17 @@
 All notable changes to `winctl2rust` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+and releases follow **GUAP Policy G10** (`YYYY.MM.DD-<h4 >` Git tags; Cargo SemVer `YYYY.M.D+<h4 >`).
+
+## [Unreleased]
+
+### Added & Changed
+- **Automated Security Scanning & Policy G10 Releases**: Added `.github/workflows/codeql.yml` (CodeQL static analysis for Rust and GitHub Actions), enforced `cargo-deny` (`advisories bans licenses sources`), standardized workspace MSRV to Rust `1.89`, and aligned `.github/workflows/release.yml` to Policy G10 (`YYYY.MM.DD-<h4 >`) tags with protected `release-approval` environments.
 
 ## [0.1.0] - 2026-11-23
 
 ### Added
-- **Workspace Scaffold**: Root `Cargo.toml` (Edition 2024, `resolver = "2"`, `rust-version = "1.88"`, Apache-2.0, `guap-kit` integration, `sha2 = "0.11"`, `windows = "0.62"`), `.cargo/config.toml` (16 MiB stack for GNU & MSVC), `rustfmt.toml`, `deny.toml`, `mcp.json`, `smithery.yaml`, `metadata.json`, `packaging/` (WinGet + Homebrew), and Apache-2.0 governance docs.
+- **Workspace Scaffold**: Root `Cargo.toml` (Edition 2024, `resolver = "2"`, `rust-version = "1.89"`, Apache-2.0, `guap-kit` integration, `sha2 = "0.11"`, `windows = "0.62"`), `.cargo/config.toml` (16 MiB stack for GNU & MSVC), `rustfmt.toml`, `deny.toml`, `mcp.json`, `smithery.yaml`, `metadata.json`, `packaging/` (WinGet + Homebrew), and Apache-2.0 governance docs.
 - **`winctl2rust-core` (`#![forbid(unsafe_code)]`)**: `WinctlError` / `WinctlResult`, `ExecutionOptions` (`dry_run`, `allow_mutating`, `confirm_destructive`), `validate_r4_compliance`, `dry_run_preview`, `PrivilegeProbe`, 22-tool `builtin_suite_catalog()`, `ToolBundle`, and `stderr` tracing initialization.
 - **`winctl2rust-report` (`#![forbid(unsafe_code)]`)**: `guap-export` wrapper supporting all 7 export formats (CSV with formula neutralization, TSV, JSON, JSONL, HTML, vertical HTML, Markdown), SHA-256/SHA-512 Merkle `CustodyManifest` sidecars, multi-table `write_report_bundle`, and `ActionAuditRecord` JSONL audit trails.
 - **`winctl2rust-cmd` (M3.1)**: 4 non-hooking command execution & scheduling tools behind `CmdBackend` with pure-Rust offline parsers/validators, `MockCmdBackend`, deterministic `dry_run` previews, `guap-mcp` policy gates, and `#[cfg(windows)]` Win32/COM implementations (`cmd script`, `cmd run`, `cmd from-proc`, `cmd atnow`).
