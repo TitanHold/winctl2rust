@@ -8,7 +8,8 @@ use guap_table::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use winctl2rust_core::{
-    WinctlError, WinctlResult, dry_run_preview, record_and_attach_rollback_snapshot, validate_r4_compliance,
+    WinctlError, WinctlResult, dry_run_preview_with_snapshot, record_and_attach_rollback_snapshot,
+    validate_r4_compliance,
 };
 
 use crate::backend::CmdBackend;
@@ -366,6 +367,47 @@ impl AtNowAction {
     pub fn rollback_store(&self) -> &Arc<RollbackStore> {
         &self.rollback_store
     }
+
+    fn build_before_snapshot(&self, req: &AtNowTaskRequest) -> RollbackSnapshot {
+        let existing_task = self
+            .backend
+            .list_scheduled_tasks(&req.folder_path)
+            .ok()
+            .and_then(|tasks| {
+                tasks
+                    .into_iter()
+                    .find(|t| t.task_name.eq_ignore_ascii_case(&req.task_name))
+            });
+        let full_task_path = if req.folder_path.ends_with('\\') {
+            format!("{}{}", req.folder_path, req.task_name)
+        } else {
+            format!("{}\\{}", req.folder_path, req.task_name)
+        };
+        let restorable = existing_task.is_none();
+        let restore_hint = if restorable {
+            format!(
+                "Remove newly scheduled task '{full_task_path}' via Task Scheduler (schtasks /Delete /TN \"{full_task_path}\" /F)"
+            )
+        } else {
+            format!(
+                "Overwriting existing scheduled task '{full_task_path}' cannot automatically restore its full prior trigger/action definition"
+            )
+        };
+        RollbackSnapshot::new(
+            self.command_id(),
+            full_task_path,
+            json!({
+                "folder_path": req.folder_path,
+                "task_name": req.task_name,
+                "existed_before": existing_task.is_some(),
+                "existing_task": existing_task,
+                "run_as_system": req.run_as_system,
+                "highest_privileges": req.highest_privileges,
+            }),
+            restore_hint,
+            restorable,
+        )
+    }
 }
 
 impl ActionCommand for AtNowAction {
@@ -390,13 +432,102 @@ impl ActionCommand for AtNowAction {
                 "arguments": { "type": "string" },
                 "working_dir": { "type": "string" },
                 "when": { "type": "string", "description": "'now', '+Ns/+Nm/+Nh', 'HH:MM', or 'YYYY-MM-DDTHH:MM:SS'" },
+                "run_at": { "type": "object", "description": "Structured schedule time spec (now | offset_seconds | time_of_day | iso_date_time)" },
                 "run_as_system": { "type": "boolean", "default": false },
                 "interactive": { "type": "boolean", "default": true },
                 "highest_privileges": { "type": "boolean", "default": false },
                 "folder_path": { "type": "string", "default": "\\" }
             },
-            "required": ["task_name", "command", "when"]
+            "required": ["task_name", "command"]
         })
+    }
+
+    fn supports_rollback(&self) -> bool {
+        true
+    }
+
+    fn rollback(&self, snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, McpToolError> {
+        if snapshot.action != self.command_id() {
+            return Err(McpToolError::InvalidParams(format!(
+                "snapshot action '{}' does not match '{}'",
+                snapshot.action,
+                self.command_id()
+            )));
+        }
+        if !snapshot.restorable {
+            return Err(McpToolError::InvalidParams(format!(
+                "rollback snapshot '{}' for '{}' is not restorable",
+                snapshot.snapshot_id, snapshot.action
+            )));
+        }
+        let existed_before = snapshot
+            .before_state
+            .get("existed_before")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if existed_before {
+            return Err(McpToolError::InvalidParams(
+                "cannot automatically restore overwritten pre-existing scheduled task".to_string(),
+            ));
+        }
+        let folder_path = snapshot
+            .before_state
+            .get("folder_path")
+            .and_then(Value::as_str)
+            .unwrap_or("\\");
+        let task_name = snapshot
+            .before_state
+            .get("task_name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| McpToolError::InvalidParams("snapshot missing 'before_state.task_name'".to_string()))?;
+
+        let currently_present = self
+            .backend
+            .list_scheduled_tasks(folder_path)
+            .ok()
+            .is_some_and(|tasks| tasks.iter().any(|t| t.task_name.eq_ignore_ascii_case(task_name)));
+
+        if dry_run {
+            return Ok(json!({
+                "dry_run": true,
+                "applied": false,
+                "rolled_back": false,
+                "action": self.command_id(),
+                "snapshot_id": snapshot.snapshot_id,
+                "target": snapshot.target,
+                "plan": {
+                    "operation": "delete_scheduled_task",
+                    "folder_path": folder_path,
+                    "task_name": task_name,
+                    "currently_present": currently_present,
+                }
+            }));
+        }
+
+        let deleted = if currently_present {
+            self.backend
+                .delete_scheduled_task(folder_path, task_name)
+                .map_err(McpToolError::from)?;
+            true
+        } else {
+            false
+        };
+        Ok(json!({
+            "dry_run": false,
+            "applied": deleted,
+            "rolled_back": true,
+            "action": self.command_id(),
+            "snapshot_id": snapshot.snapshot_id,
+            "target": snapshot.target,
+            "restored": {
+                "operation": "delete_scheduled_task",
+                "folder_path": folder_path,
+                "task_name": task_name,
+                "deleted": deleted,
+                "already_absent": !deleted,
+            }
+        }))
     }
 
     fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
@@ -407,6 +538,7 @@ impl ActionCommand for AtNowAction {
             .run_at
             .resolve_start_boundary(Local::now())
             .map_err(McpToolError::from)?;
+        let snapshot = self.build_before_snapshot(&req);
         if dry_run {
             let logon_type = if req.run_as_system {
                 "TASK_LOGON_SERVICE_ACCOUNT"
@@ -420,7 +552,7 @@ impl ActionCommand for AtNowAction {
             } else {
                 "TASK_RUNLEVEL_LUA"
             };
-            return Ok(dry_run_preview(
+            return Ok(dry_run_preview_with_snapshot(
                 self.command_id(),
                 "Preview Task Scheduler v2 ITaskService registration without creating scheduled task",
                 json!({
@@ -435,45 +567,9 @@ impl ActionCommand for AtNowAction {
                     "logon_type": logon_type,
                     "run_level": run_level,
                 }),
+                snapshot,
             ));
         }
-
-        let existing_task = self
-            .backend
-            .list_scheduled_tasks(&req.folder_path)
-            .ok()
-            .and_then(|tasks| {
-                tasks
-                    .into_iter()
-                    .find(|t| t.task_name.eq_ignore_ascii_case(&req.task_name))
-            });
-        let full_task_path = if req.folder_path.ends_with('\\') {
-            format!("{}{}", req.folder_path, req.task_name)
-        } else {
-            format!("{}\\{}", req.folder_path, req.task_name)
-        };
-        let restore_hint = match &existing_task {
-            Some(_) => {
-                format!("Re-register prior scheduled task definition for '{full_task_path}' from captured before_state")
-            }
-            None => format!(
-                "Remove newly scheduled task '{full_task_path}' via Task Scheduler (schtasks /Delete /TN \"{full_task_path}\" /F)"
-            ),
-        };
-        let snapshot = RollbackSnapshot::new(
-            self.command_id(),
-            full_task_path,
-            json!({
-                "folder_path": req.folder_path,
-                "task_name": req.task_name,
-                "existed_before": existing_task.is_some(),
-                "existing_task": existing_task,
-                "run_as_system": req.run_as_system,
-                "highest_privileges": req.highest_privileges,
-            }),
-            restore_hint,
-            true,
-        );
 
         let res = self.backend.schedule_task(&req).map_err(McpToolError::from)?;
         record_and_attach_rollback_snapshot(

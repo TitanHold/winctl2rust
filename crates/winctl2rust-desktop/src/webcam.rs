@@ -9,7 +9,8 @@ use guap_table::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use winctl2rust_core::{
-    WinctlError, WinctlResult, dry_run_preview, record_and_attach_rollback_snapshot, validate_r4_compliance,
+    WinctlError, WinctlResult, dry_run_preview_with_snapshot, record_and_attach_rollback_snapshot,
+    validate_r4_compliance,
 };
 
 use crate::backend::{DesktopBackend, RawVideoFrame, VideoPixelFormat, WebcamDeviceInfo, validate_safe_path};
@@ -378,6 +379,81 @@ impl ActionCommand for WebcamCaptureAction {
         })
     }
 
+    fn supports_rollback(&self) -> bool {
+        true
+    }
+
+    fn rollback(&self, snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, McpToolError> {
+        if snapshot.action != self.command_id() {
+            return Err(McpToolError::InvalidParams(format!(
+                "snapshot action '{}' does not match '{}'",
+                snapshot.action,
+                self.command_id()
+            )));
+        }
+        if !snapshot.restorable {
+            return Err(McpToolError::InvalidParams(format!(
+                "rollback snapshot '{}' for '{}' is not restorable",
+                snapshot.snapshot_id, snapshot.action
+            )));
+        }
+        let existed_before = snapshot
+            .before_state
+            .get("existed_before")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if existed_before {
+            return Err(McpToolError::InvalidParams(
+                "cannot automatically restore overwritten pre-existing image file".to_string(),
+            ));
+        }
+        let raw_output_path = snapshot
+            .before_state
+            .get("output_path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| McpToolError::InvalidParams("snapshot missing 'before_state.output_path'".to_string()))?;
+        let output_path = validate_safe_path(raw_output_path, "output_path").map_err(McpToolError::from)?;
+        validate_r4_compliance("capture", std::slice::from_ref(&output_path)).map_err(McpToolError::from)?;
+        let path = Path::new(&output_path);
+        if dry_run {
+            return Ok(json!({
+                "dry_run": true,
+                "applied": false,
+                "rolled_back": false,
+                "action": self.command_id(),
+                "snapshot_id": snapshot.snapshot_id,
+                "target": snapshot.target,
+                "plan": {
+                    "operation": "remove_captured_image",
+                    "output_path": output_path,
+                    "currently_exists": path.exists(),
+                }
+            }));
+        }
+        let removed = match fs::remove_file(path) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                return Err(McpToolError::ExecutionFailed(format!(
+                    "failed removing captured image '{output_path}': {e}"
+                )));
+            }
+        };
+        Ok(json!({
+            "dry_run": false,
+            "applied": removed,
+            "rolled_back": true,
+            "action": self.command_id(),
+            "snapshot_id": snapshot.snapshot_id,
+            "target": snapshot.target,
+            "restored": {
+                "operation": "remove_captured_image",
+                "output_path": output_path,
+                "already_absent": !removed,
+            }
+        }))
+    }
+
     fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
         let input: WebcamCaptureInput = serde_json::from_value(args.clone())
             .map_err(|e| McpToolError::InvalidParams(format!("invalid desktop_webcam_capture request: {e}")))?;
@@ -393,18 +469,6 @@ impl ActionCommand for WebcamCaptureAction {
         let img_format = StillImageFormat::parse(input.format.as_deref(), &output_path).map_err(McpToolError::from)?;
         let device_index = input.device_index.unwrap_or(0);
 
-        if dry_run {
-            return Ok(dry_run_preview(
-                self.command_id(),
-                "Preview webcam capture without opening IMFSourceReader or writing output file",
-                json!({
-                    "device_index": device_index,
-                    "output_path": output_path,
-                    "format": img_format.label(),
-                }),
-            ));
-        }
-
         let out_p = Path::new(&output_path);
         let existed_before = out_p.exists();
         let prior_meta = if existed_before {
@@ -417,24 +481,6 @@ impl ActionCommand for WebcamCaptureAction {
         } else {
             None
         };
-
-        let frame = self
-            .backend
-            .capture_webcam_frame(device_index)
-            .map_err(McpToolError::from)?;
-        let encoded = match img_format {
-            StillImageFormat::Bmp => encode_bmp_24(&frame).map_err(McpToolError::from)?,
-            StillImageFormat::Ppm => encode_ppm_p6(&frame).map_err(McpToolError::from)?,
-        };
-        if let Some(parent) = out_p.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)
-                .map_err(|e| McpToolError::ExecutionFailed(format!("failed to create directory: {e}")))?;
-        }
-        fs::write(out_p, &encoded)
-            .map_err(|e| McpToolError::ExecutionFailed(format!("failed to write '{output_path}': {e}")))?;
-
         let restore_hint = if !existed_before {
             format!("Delete newly created capture image '{output_path}'")
         } else {
@@ -452,6 +498,36 @@ impl ActionCommand for WebcamCaptureAction {
             restore_hint,
             !existed_before,
         );
+
+        if dry_run {
+            return Ok(dry_run_preview_with_snapshot(
+                self.command_id(),
+                "Preview webcam capture without opening IMFSourceReader or writing output file",
+                json!({
+                    "device_index": device_index,
+                    "output_path": output_path,
+                    "format": img_format.label(),
+                }),
+                snapshot,
+            ));
+        }
+
+        let frame = self
+            .backend
+            .capture_webcam_frame(device_index)
+            .map_err(McpToolError::from)?;
+        let encoded = match img_format {
+            StillImageFormat::Bmp => encode_bmp_24(&frame).map_err(McpToolError::from)?,
+            StillImageFormat::Ppm => encode_ppm_p6(&frame).map_err(McpToolError::from)?,
+        };
+        if let Some(parent) = out_p.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|e| McpToolError::ExecutionFailed(format!("failed to create directory: {e}")))?;
+        }
+        fs::write(out_p, &encoded)
+            .map_err(|e| McpToolError::ExecutionFailed(format!("failed to write '{output_path}': {e}")))?;
 
         record_and_attach_rollback_snapshot(
             &self.rollback_store,

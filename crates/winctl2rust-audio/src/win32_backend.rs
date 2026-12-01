@@ -30,7 +30,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_BINARY, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
-    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
+    RegSetValueExW,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -1201,16 +1202,17 @@ impl AudioBackend for Win32AudioBackend {
 
             let bag_h = HSTRING::from(AUDIO_APP_PROPERTY_BAG_GUID);
             let mut bag_hkey = HKEY::default();
-            let (b3, b4, b5) =
+            let (b3, b4, b5, raw_1sps) =
                 if unsafe { RegOpenKeyExW(sub_hkey, &bag_h, None, KEY_READ, &mut bag_hkey) } == ERROR_SUCCESS {
                     let _bag_guard = OwnedHKey(bag_hkey);
                     (
                         query_reg_binary(bag_hkey, "3"),
                         query_reg_binary(bag_hkey, "4"),
                         query_reg_binary(bag_hkey, "5"),
+                        query_reg_binary(bag_hkey, "1").filter(|b| b.len() >= 8 && &b[4..8] == b"1SPS"),
                     )
                 } else {
-                    (None, None, None)
+                    (None, None, None, None)
                 };
 
             records.push(RawAppPropertyStoreRecord {
@@ -1220,7 +1222,7 @@ impl AudioBackend for Win32AudioBackend {
                 blob_3_volume: b3,
                 blob_4_channels: b4,
                 blob_5_mute: b5,
-                raw_1sps_container: None,
+                raw_1sps_container: raw_1sps,
             });
         }
         Ok(records)
@@ -1245,6 +1247,33 @@ impl AudioBackend for Win32AudioBackend {
             return Ok(());
         }
 
+        if let Some(ref def_val) = patch.default_value {
+            let mut sub_key = HKEY::default();
+            let sub_status = unsafe {
+                RegCreateKeyExW(
+                    root_key,
+                    &subkey_h,
+                    None,
+                    None,
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_WRITE,
+                    None,
+                    &mut sub_key,
+                    None,
+                )
+            };
+            if sub_status != ERROR_SUCCESS {
+                return Err(map_win32_status(sub_status.0, "RegCreateKeyExW(PropertyStore subkey)"));
+            }
+            let _sub_guard = OwnedHKey(sub_key);
+            let units: Vec<u16> = def_val.encode_utf16().chain(std::iter::once(0)).collect();
+            let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+            let s = unsafe { RegSetValueExW(sub_key, PCWSTR::null(), None, REG_SZ, Some(&bytes)) };
+            if s != ERROR_SUCCESS {
+                return Err(map_win32_status(s.0, "RegSetValueExW('(Default)')"));
+            }
+        }
+
         let bag_path = format!("{subkey}\\{AUDIO_APP_PROPERTY_BAG_GUID}");
         let bag_h = HSTRING::from(bag_path.as_str());
         let mut bag_key = HKEY::default();
@@ -1266,25 +1295,54 @@ impl AudioBackend for Win32AudioBackend {
         }
         let _bag_guard = OwnedHKey(bag_key);
 
-        if let Some(vol) = patch.volume_scalar {
+        if patch.clear_volume {
+            delete_reg_value(bag_key, w!("3"), "RegDeleteValueW('3')")?;
+        } else if let Some(ref bytes) = patch.raw_blob_3 {
+            let s = unsafe { RegSetValueExW(bag_key, w!("3"), None, REG_BINARY, Some(bytes)) };
+            if s != ERROR_SUCCESS {
+                return Err(map_win32_status(s.0, "RegSetValueExW('3')"));
+            }
+        } else if let Some(vol) = patch.volume_scalar {
             let bytes = encode_propvar_r4(vol)?;
             let s = unsafe { RegSetValueExW(bag_key, w!("3"), None, REG_BINARY, Some(&bytes)) };
             if s != ERROR_SUCCESS {
                 return Err(map_win32_status(s.0, "RegSetValueExW('3')"));
             }
         }
-        if let Some(ref chs) = patch.channel_volumes {
+        if patch.clear_channels {
+            delete_reg_value(bag_key, w!("4"), "RegDeleteValueW('4')")?;
+        } else if let Some(ref bytes) = patch.raw_blob_4 {
+            let s = unsafe { RegSetValueExW(bag_key, w!("4"), None, REG_BINARY, Some(bytes)) };
+            if s != ERROR_SUCCESS {
+                return Err(map_win32_status(s.0, "RegSetValueExW('4')"));
+            }
+        } else if let Some(ref chs) = patch.channel_volumes {
             let bytes = encode_propvar_r4_array(chs)?;
             let s = unsafe { RegSetValueExW(bag_key, w!("4"), None, REG_BINARY, Some(&bytes)) };
             if s != ERROR_SUCCESS {
                 return Err(map_win32_status(s.0, "RegSetValueExW('4')"));
             }
         }
-        if let Some(muted) = patch.muted {
+        if patch.clear_mute {
+            delete_reg_value(bag_key, w!("5"), "RegDeleteValueW('5')")?;
+        } else if let Some(ref bytes) = patch.raw_blob_5 {
+            let s = unsafe { RegSetValueExW(bag_key, w!("5"), None, REG_BINARY, Some(bytes)) };
+            if s != ERROR_SUCCESS {
+                return Err(map_win32_status(s.0, "RegSetValueExW('5')"));
+            }
+        } else if let Some(muted) = patch.muted {
             let bytes = encode_propvar_bool(muted);
             let s = unsafe { RegSetValueExW(bag_key, w!("5"), None, REG_BINARY, Some(&bytes)) };
             if s != ERROR_SUCCESS {
                 return Err(map_win32_status(s.0, "RegSetValueExW('5')"));
+            }
+        }
+        if patch.clear_1sps_container {
+            delete_reg_value(bag_key, w!("1"), "RegDeleteValueW('1')")?;
+        } else if let Some(ref bytes) = patch.raw_1sps_container {
+            let s = unsafe { RegSetValueExW(bag_key, w!("1"), None, REG_BINARY, Some(bytes)) };
+            if s != ERROR_SUCCESS {
+                return Err(map_win32_status(s.0, "RegSetValueExW('1')"));
             }
         }
         Ok(())
@@ -1492,6 +1550,14 @@ fn query_reg_sz(hkey: HKEY, name: Option<&str>) -> Option<String> {
         .map(|c| u16::from_le_bytes(*c))
         .collect();
     Some(String::from_utf16_lossy(&units).trim_end_matches('\0').to_string())
+}
+
+fn delete_reg_value(hkey: HKEY, name: PCWSTR, context: &str) -> WinctlResult<()> {
+    let status = unsafe { RegDeleteValueW(hkey, name) };
+    if status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND || status == ERROR_NOT_FOUND {
+        return Ok(());
+    }
+    Err(map_win32_status(status.0, context))
 }
 
 fn query_reg_binary(hkey: HKEY, name: &str) -> Option<Vec<u8>> {

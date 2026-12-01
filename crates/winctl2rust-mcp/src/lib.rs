@@ -41,6 +41,11 @@ pub fn build_registry_from_bundle(policy: PolicyMode, bundle: &ToolBundle) -> Mc
     registry
 }
 
+pub fn build_registry_with_rollback_store(policy: PolicyMode, rollback_store: Arc<RollbackStore>) -> McpServerRegistry {
+    let bundle = collect_default_bundle_with_rollback_store(rollback_store);
+    build_registry_from_bundle(policy, &bundle)
+}
+
 pub fn build_registry(policy: PolicyMode) -> McpServerRegistry {
     let bundle = collect_default_bundle();
     build_registry_from_bundle(policy, &bundle)
@@ -52,6 +57,13 @@ pub fn get_tools_manifest(policy: PolicyMode) -> Value {
 
 pub fn run_stdio_server(policy: PolicyMode) -> anyhow::Result<()> {
     build_registry(policy).serve_stdio()
+}
+
+pub fn run_stdio_server_with_rollback_store(
+    policy: PolicyMode,
+    rollback_store: Arc<RollbackStore>,
+) -> anyhow::Result<()> {
+    build_registry_with_rollback_store(policy, rollback_store).serve_stdio()
 }
 
 #[cfg(test)]

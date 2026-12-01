@@ -10,7 +10,8 @@ use guap_table::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use winctl2rust_core::{
-    WinctlError, WinctlResult, dry_run_preview, record_and_attach_rollback_snapshot, validate_r4_compliance,
+    WinctlError, WinctlResult, dry_run_preview_with_snapshot, record_and_attach_rollback_snapshot,
+    validate_r4_compliance, validate_safe_path,
 };
 
 use crate::backend::CmdBackend;
@@ -1111,6 +1112,61 @@ impl ActionCommand for ScriptAction {
         })
     }
 
+    fn supports_rollback(&self) -> bool {
+        true
+    }
+
+    fn rollback(&self, snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, McpToolError> {
+        if snapshot.action != self.command_id() {
+            return Err(McpToolError::InvalidParams(format!(
+                "snapshot action '{}' does not match '{}'",
+                snapshot.action,
+                self.command_id()
+            )));
+        }
+        if !snapshot.restorable {
+            return Err(McpToolError::InvalidParams(format!(
+                "rollback snapshot '{}' for '{}' is not restorable",
+                snapshot.snapshot_id, snapshot.action
+            )));
+        }
+        let steps = snapshot
+            .before_state
+            .get("steps")
+            .and_then(Value::as_array)
+            .ok_or_else(|| McpToolError::InvalidParams("snapshot missing 'before_state.steps' array".to_string()))?;
+
+        let mut plan = Vec::with_capacity(steps.len());
+        for step in steps.iter().rev() {
+            plan.push(describe_step_rollback(step)?);
+        }
+        if dry_run {
+            return Ok(json!({
+                "dry_run": true,
+                "applied": false,
+                "rolled_back": false,
+                "action": self.command_id(),
+                "snapshot_id": snapshot.snapshot_id,
+                "target": snapshot.target,
+                "plan": plan,
+            }));
+        }
+
+        let mut restored = Vec::with_capacity(steps.len());
+        for step in steps.iter().rev() {
+            restored.push(revert_script_step(step)?);
+        }
+        Ok(json!({
+            "dry_run": false,
+            "applied": true,
+            "rolled_back": true,
+            "action": self.command_id(),
+            "snapshot_id": snapshot.snapshot_id,
+            "target": snapshot.target,
+            "restored": restored,
+        }))
+    }
+
     fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
         let script = args
             .get("script")
@@ -1118,6 +1174,7 @@ impl ActionCommand for ScriptAction {
             .ok_or_else(|| McpToolError::InvalidParams("missing string parameter 'script'".to_string()))?;
         let vars = extract_vars(args)?;
         let parsed = parse_script(script, &vars).map_err(McpToolError::from)?;
+        let (step_before, snapshot) = build_script_before_snapshot(self.command_id(), &parsed);
 
         if dry_run {
             let plan = parsed
@@ -1131,85 +1188,37 @@ impl ActionCommand for ScriptAction {
                     })
                 })
                 .collect::<Vec<_>>();
-            return Ok(dry_run_preview(
+            return Ok(dry_run_preview_with_snapshot(
                 self.command_id(),
                 "Preview command script DSL execution without modifying OS state",
                 Value::Array(plan),
+                snapshot,
             ));
         }
 
-        let mut step_before = Vec::with_capacity(parsed.len());
-        let mut all_restorable = true;
-        for step in &parsed {
-            let before = match &step.command {
-                ScriptCommand::IniFile { file, section, key, .. } => {
-                    let existed = file.exists();
-                    let prior_content = if existed {
-                        fs::read_to_string(file).ok().filter(|s| s.len() <= 65_536)
-                    } else {
-                        None
-                    };
-                    json!({
-                        "line_no": step.line_no,
-                        "verb": "inifile",
-                        "file": file,
-                        "section": section,
-                        "key": key,
-                        "existed_before": existed,
-                        "prior_content": prior_content,
-                    })
-                }
-                ScriptCommand::Shortcut { folder, title, .. } => {
-                    let mut lnk_path = PathBuf::from(folder);
-                    lnk_path.push(format!("{title}.lnk"));
-                    json!({
-                        "line_no": step.line_no,
-                        "verb": "shortcut",
-                        "lnk_path": lnk_path,
-                        "existed_before": lnk_path.exists(),
-                    })
-                }
-                cmd => {
-                    all_restorable = false;
-                    json!({
-                        "line_no": step.line_no,
-                        "verb": cmd.verb_name(),
-                        "target": cmd.target_summary(),
-                        "risk": cmd.risk_label(),
-                    })
-                }
-            };
-            step_before.push(before);
-        }
-        let target_label = if parsed.len() == 1 {
-            format!(
-                "{}:{}",
-                parsed[0].command.verb_name(),
-                parsed[0].command.target_summary()
-            )
-        } else {
-            format!("script:{} steps", parsed.len())
-        };
-        let restore_hint = if all_restorable {
-            "Restore prior INI contents or remove created .lnk shortcut from captured before_state".to_string()
-        } else {
-            "Script includes non-reversible system/process actions; review before_state.steps and reverse manually where applicable".to_string()
-        };
-        let snapshot = RollbackSnapshot::new(
-            self.command_id(),
-            target_label,
-            json!({
-                "step_count": parsed.len(),
-                "steps": step_before,
-            }),
-            restore_hint,
-            all_restorable,
-        );
-
         let mut results = Vec::with_capacity(parsed.len());
-        for step in &parsed {
-            let res = self.backend.execute_script(&step.command).map_err(McpToolError::from)?;
-            results.push(res);
+        for (idx, step) in parsed.iter().enumerate() {
+            match self.backend.execute_script(&step.command) {
+                Ok(res) => results.push(res),
+                Err(err) => {
+                    let mut revert_failures = Vec::new();
+                    for prev in step_before[..idx].iter().rev() {
+                        let verb = prev.get("verb").and_then(Value::as_str).unwrap_or("");
+                        if matches!(verb, "inifile" | "shortcut")
+                            && let Err(rb_err) = revert_script_step(prev)
+                        {
+                            revert_failures.push(rb_err.to_string());
+                        }
+                    }
+                    if revert_failures.is_empty() {
+                        return Err(McpToolError::from(err));
+                    }
+                    return Err(McpToolError::ExecutionFailed(format!(
+                        "{err}; mid-flight step rollback encountered errors: {}",
+                        revert_failures.join("; ")
+                    )));
+                }
+            }
         }
 
         record_and_attach_rollback_snapshot(
@@ -1222,6 +1231,274 @@ impl ActionCommand for ScriptAction {
             }),
             snapshot,
         )
+    }
+}
+
+const MAX_SCRIPT_SNAPSHOT_BYTES: usize = 65_536;
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn decode_hex(hex: &str) -> Result<Vec<u8>, McpToolError> {
+    let trimmed = hex.trim();
+    if !trimmed.len().is_multiple_of(2) {
+        return Err(McpToolError::InvalidParams(format!(
+            "hex payload has odd length {}",
+            trimmed.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(trimmed.len() / 2);
+    for pair in trimmed.as_bytes().as_chunks::<2>().0 {
+        let s = std::str::from_utf8(pair)
+            .map_err(|_| McpToolError::InvalidParams("non-UTF-8 byte in hex payload".to_string()))?;
+        let byte =
+            u8::from_str_radix(s, 16).map_err(|_| McpToolError::InvalidParams(format!("invalid hex byte '{s}'")))?;
+        out.push(byte);
+    }
+    Ok(out)
+}
+
+fn build_script_before_snapshot(command_id: &str, parsed: &[ParsedScriptCommand]) -> (Vec<Value>, RollbackSnapshot) {
+    let mut step_before = Vec::with_capacity(parsed.len());
+    let mut all_restorable = true;
+    for step in parsed {
+        let before = match &step.command {
+            ScriptCommand::IniFile { file, section, key, .. } => {
+                let existed = file.exists();
+                let (prior_content, prior_truncated) = if existed {
+                    match fs::read(file) {
+                        Ok(bytes) if bytes.len() <= MAX_SCRIPT_SNAPSHOT_BYTES => match String::from_utf8(bytes) {
+                            Ok(s) => (Some(s), false),
+                            Err(_) => (None, true),
+                        },
+                        _ => (None, true),
+                    }
+                } else {
+                    (None, false)
+                };
+                if existed && prior_truncated {
+                    all_restorable = false;
+                }
+                json!({
+                    "line_no": step.line_no,
+                    "verb": "inifile",
+                    "file": file,
+                    "section": section,
+                    "key": key,
+                    "existed_before": existed,
+                    "prior_content": prior_content,
+                    "prior_truncated": prior_truncated,
+                })
+            }
+            ScriptCommand::Shortcut { folder, title, .. } => {
+                let mut lnk_path = PathBuf::from(folder);
+                lnk_path.push(format!("{title}.lnk"));
+                let existed = lnk_path.exists();
+                let (prior_bytes_hex, prior_truncated) = if existed {
+                    match fs::read(&lnk_path) {
+                        Ok(bytes) if bytes.len() <= MAX_SCRIPT_SNAPSHOT_BYTES => {
+                            (Some(encode_hex_lower(&bytes)), false)
+                        }
+                        _ => (None, true),
+                    }
+                } else {
+                    (None, false)
+                };
+                if existed && prior_truncated {
+                    all_restorable = false;
+                }
+                json!({
+                    "line_no": step.line_no,
+                    "verb": "shortcut",
+                    "lnk_path": lnk_path,
+                    "existed_before": existed,
+                    "prior_bytes_hex": prior_bytes_hex,
+                    "prior_truncated": prior_truncated,
+                })
+            }
+            cmd => {
+                all_restorable = false;
+                json!({
+                    "line_no": step.line_no,
+                    "verb": cmd.verb_name(),
+                    "target": cmd.target_summary(),
+                    "risk": cmd.risk_label(),
+                })
+            }
+        };
+        step_before.push(before);
+    }
+    let target_label = if parsed.len() == 1 {
+        format!(
+            "{}:{}",
+            parsed[0].command.verb_name(),
+            parsed[0].command.target_summary()
+        )
+    } else {
+        format!("script:{} steps", parsed.len())
+    };
+    let restore_hint = if all_restorable {
+        "Restore prior INI contents or remove created .lnk shortcut from captured before_state".to_string()
+    } else {
+        "Script includes non-reversible or truncated (>64 KiB) actions; review before_state.steps and reverse manually where applicable".to_string()
+    };
+    let snapshot = RollbackSnapshot::new(
+        command_id,
+        target_label,
+        json!({
+            "step_count": parsed.len(),
+            "steps": step_before,
+        }),
+        restore_hint,
+        all_restorable,
+    );
+    (step_before, snapshot)
+}
+
+fn describe_step_rollback(step: &Value) -> Result<Value, McpToolError> {
+    let verb = step.get("verb").and_then(Value::as_str).unwrap_or("");
+    let existed_before = step.get("existed_before").and_then(Value::as_bool).unwrap_or(false);
+    let prior_truncated = step.get("prior_truncated").and_then(Value::as_bool).unwrap_or(false);
+    if prior_truncated {
+        return Err(McpToolError::InvalidParams(format!(
+            "script step '{verb}' prior state was truncated (> 64 KiB) and cannot be automatically restored"
+        )));
+    }
+    match verb {
+        "inifile" => {
+            let raw_file = step
+                .get("file")
+                .and_then(Value::as_str)
+                .ok_or_else(|| McpToolError::InvalidParams("inifile step missing 'file'".to_string()))?;
+            let file = validate_safe_path(raw_file, "file").map_err(McpToolError::from)?;
+            validate_r4_compliance("inifile", std::slice::from_ref(&file)).map_err(McpToolError::from)?;
+            Ok(json!({
+                "verb": "inifile",
+                "file": file,
+                "currently_exists": Path::new(&file).exists(),
+                "action": if existed_before { "restore_prior_content" } else { "remove_created_file" },
+            }))
+        }
+        "shortcut" => {
+            let raw_lnk_path = step
+                .get("lnk_path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| McpToolError::InvalidParams("shortcut step missing 'lnk_path'".to_string()))?;
+            let lnk_path = validate_safe_path(raw_lnk_path, "lnk_path").map_err(McpToolError::from)?;
+            validate_r4_compliance("shortcut", std::slice::from_ref(&lnk_path)).map_err(McpToolError::from)?;
+            Ok(json!({
+                "verb": "shortcut",
+                "lnk_path": lnk_path,
+                "currently_exists": Path::new(&lnk_path).exists(),
+                "action": if existed_before { "restore_prior_bytes" } else { "remove_created_lnk" },
+            }))
+        }
+        other => Err(McpToolError::InvalidParams(format!(
+            "script step verb '{other}' does not support automated rollback"
+        ))),
+    }
+}
+
+fn revert_script_step(step: &Value) -> Result<Value, McpToolError> {
+    let verb = step.get("verb").and_then(Value::as_str).unwrap_or("");
+    let existed_before = step.get("existed_before").and_then(Value::as_bool).unwrap_or(false);
+    let prior_truncated = step.get("prior_truncated").and_then(Value::as_bool).unwrap_or(false);
+    if prior_truncated {
+        return Err(McpToolError::InvalidParams(format!(
+            "script step '{verb}' prior state was truncated (> 64 KiB) and cannot be automatically restored"
+        )));
+    }
+    match verb {
+        "inifile" => {
+            let raw_file = step
+                .get("file")
+                .and_then(Value::as_str)
+                .ok_or_else(|| McpToolError::InvalidParams("inifile step missing 'file'".to_string()))?;
+            let file = validate_safe_path(raw_file, "file").map_err(McpToolError::from)?;
+            validate_r4_compliance("inifile", std::slice::from_ref(&file)).map_err(McpToolError::from)?;
+            let path = Path::new(&file);
+            if existed_before {
+                let content = step
+                    .get("prior_content")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| McpToolError::InvalidParams("inifile step missing 'prior_content'".to_string()))?;
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| McpToolError::ExecutionFailed(format!("failed creating parent dir: {e}")))?;
+                }
+                fs::write(path, content)
+                    .map_err(|e| McpToolError::ExecutionFailed(format!("failed restoring INI '{file}': {e}")))?;
+                Ok(json!({ "verb": "inifile", "file": file, "action": "restored_prior_content" }))
+            } else {
+                let removed = match fs::remove_file(path) {
+                    Ok(()) => true,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(e) => {
+                        return Err(McpToolError::ExecutionFailed(format!(
+                            "failed removing created INI '{file}': {e}"
+                        )));
+                    }
+                };
+                Ok(json!({
+                    "verb": "inifile",
+                    "file": file,
+                    "action": "removed_created_file",
+                    "already_absent": !removed,
+                }))
+            }
+        }
+        "shortcut" => {
+            let raw_lnk_path = step
+                .get("lnk_path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| McpToolError::InvalidParams("shortcut step missing 'lnk_path'".to_string()))?;
+            let lnk_path = validate_safe_path(raw_lnk_path, "lnk_path").map_err(McpToolError::from)?;
+            validate_r4_compliance("shortcut", std::slice::from_ref(&lnk_path)).map_err(McpToolError::from)?;
+            let path = Path::new(&lnk_path);
+            if existed_before {
+                let hex = step.get("prior_bytes_hex").and_then(Value::as_str).ok_or_else(|| {
+                    McpToolError::InvalidParams("shortcut step missing 'prior_bytes_hex'".to_string())
+                })?;
+                let bytes = decode_hex(hex)?;
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| McpToolError::ExecutionFailed(format!("failed creating parent dir: {e}")))?;
+                }
+                fs::write(path, bytes).map_err(|e| {
+                    McpToolError::ExecutionFailed(format!("failed restoring shortcut '{lnk_path}': {e}"))
+                })?;
+                Ok(json!({ "verb": "shortcut", "lnk_path": lnk_path, "action": "restored_prior_bytes" }))
+            } else {
+                let removed = match fs::remove_file(path) {
+                    Ok(()) => true,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(e) => {
+                        return Err(McpToolError::ExecutionFailed(format!(
+                            "failed removing created shortcut '{lnk_path}': {e}"
+                        )));
+                    }
+                };
+                Ok(json!({
+                    "verb": "shortcut",
+                    "lnk_path": lnk_path,
+                    "action": "removed_created_lnk",
+                    "already_absent": !removed,
+                }))
+            }
+        }
+        other => Err(McpToolError::InvalidParams(format!(
+            "script step verb '{other}' does not support automated rollback"
+        ))),
     }
 }
 

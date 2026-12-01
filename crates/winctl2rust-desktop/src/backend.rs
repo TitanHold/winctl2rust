@@ -1,30 +1,9 @@
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+pub use winctl2rust_core::validate_safe_path;
 use winctl2rust_core::{WinctlError, WinctlResult};
-
-pub fn validate_safe_path(raw: &str, field_name: &str) -> WinctlResult<String> {
-    if raw.contains('\0') {
-        return Err(WinctlError::InvalidInput(format!(
-            "{field_name} must not contain NUL bytes"
-        )));
-    }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(WinctlError::InvalidInput(format!("{field_name} must not be empty")));
-    }
-    if Path::new(trimmed)
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-        || trimmed.split(['/', '\\']).any(|seg| seg == "..")
-    {
-        return Err(WinctlError::InvalidInput(format!(
-            "{field_name} must not contain parent-directory ('..') traversal"
-        )));
-    }
-    Ok(trimmed.to_string())
-}
 
 pub fn format_hwnd(hwnd: u64) -> String {
     format!("0x{hwnd:08X}")
@@ -293,6 +272,7 @@ pub trait DesktopBackend: Send + Sync {
     fn clear_clipboard(&self) -> WinctlResult<ClipboardControlResult>;
     fn set_clipboard_text(&self, text: &str) -> WinctlResult<ClipboardControlResult>;
     fn set_clipboard_payload(&self, format_id: u32, payload: &[u8]) -> WinctlResult<ClipboardControlResult>;
+    fn set_clipboard_formats(&self, formats: &[(u32, Vec<u8>)]) -> WinctlResult<ClipboardControlResult>;
     fn monitor_clipboard_update(&self, timeout_ms: u32) -> WinctlResult<Option<ClipboardFormatEntry>>;
 
     fn default_clip_hist_db_path(&self) -> Option<PathBuf> {
@@ -377,6 +357,13 @@ impl DesktopBackend for UnsupportedDesktopBackend {
     fn set_clipboard_payload(&self, format_id: u32, _payload: &[u8]) -> WinctlResult<ClipboardControlResult> {
         Err(WinctlError::UnsupportedOnPlatform(format!(
             "SetClipboardData(format={format_id}) requires Windows"
+        )))
+    }
+
+    fn set_clipboard_formats(&self, formats: &[(u32, Vec<u8>)]) -> WinctlResult<ClipboardControlResult> {
+        Err(WinctlError::UnsupportedOnPlatform(format!(
+            "SetClipboardData({} formats) requires Windows",
+            formats.len()
         )))
     }
 
@@ -706,21 +693,38 @@ impl DesktopBackend for MockDesktopBackend {
     }
 
     fn set_clipboard_payload(&self, format_id: u32, payload: &[u8]) -> WinctlResult<ClipboardControlResult> {
+        self.set_clipboard_formats(&[(format_id, payload.to_vec())])
+    }
+
+    fn set_clipboard_formats(&self, formats: &[(u32, Vec<u8>)]) -> WinctlResult<ClipboardControlResult> {
         self.check_faults()?;
-        let entry = crate::clipboard::build_clipboard_entry(format_id, None, payload.to_vec());
-        let size_bytes = entry.size_bytes;
+        if formats.is_empty() {
+            return self.clear_clipboard();
+        }
+        let mut total_bytes = 0u64;
+        let mut built = Vec::with_capacity(formats.len());
+        for (format_id, payload) in formats {
+            let entry = crate::clipboard::build_clipboard_entry(*format_id, None, payload.clone());
+            total_bytes += entry.size_bytes;
+            built.push(entry);
+        }
+        let first_fmt = formats.first().map(|(id, _)| *id);
         let mut entries = self.clipboard_entries.lock().unwrap();
         entries.clear();
-        entries.push(entry);
+        entries.extend(built);
         self.action_log
             .lock()
             .unwrap()
-            .push(format!("clipboard:set:{format_id}:{size_bytes}"));
+            .push(format!("clipboard:set_formats:{}:{}", formats.len(), total_bytes));
         Ok(ClipboardControlResult {
-            operation: "set_payload".to_string(),
-            format_id: Some(format_id),
-            size_bytes,
-            message: format!("Set clipboard format {format_id} ({size_bytes} bytes)"),
+            operation: if formats.len() == 1 {
+                "set_payload".to_string()
+            } else {
+                "set_formats".to_string()
+            },
+            format_id: first_fmt,
+            size_bytes: total_bytes,
+            message: format!("Set {} clipboard format(s) ({total_bytes} bytes)", formats.len()),
         })
     }
 

@@ -12,6 +12,7 @@ pub trait CmdBackend: Send + Sync {
     fn spawn_from_parent(&self, req: &FromProcessRequest) -> WinctlResult<FromProcessResult>;
     fn list_scheduled_tasks(&self, folder: &str) -> WinctlResult<Vec<AtNowTaskInfo>>;
     fn schedule_task(&self, req: &AtNowTaskRequest) -> WinctlResult<AtNowScheduleResult>;
+    fn delete_scheduled_task(&self, folder: &str, task_name: &str) -> WinctlResult<()>;
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -57,6 +58,12 @@ impl CmdBackend for UnsupportedCmdBackend {
             req.task_name
         )))
     }
+
+    fn delete_scheduled_task(&self, _folder: &str, task_name: &str) -> WinctlResult<()> {
+        Err(WinctlError::UnsupportedOnPlatform(format!(
+            "Task deletion ('{task_name}') requires Windows Task Scheduler v2 COM APIs"
+        )))
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -68,7 +75,11 @@ pub struct MockCmdBackend {
     pub launched_profiles: std::sync::Mutex<Vec<String>>,
     pub spawned_from_proc: std::sync::Mutex<Vec<(u32, String)>>,
     pub scheduled_requests: std::sync::Mutex<Vec<String>>,
+    pub deleted_tasks: std::sync::Mutex<Vec<(String, String)>>,
     pub inject_permission_denied_on_from_proc: std::sync::atomic::AtomicBool,
+    pub apply_ini_to_disk: std::sync::atomic::AtomicBool,
+    pub fail_script_on_call: std::sync::Mutex<Option<usize>>,
+    pub script_call_count: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -109,8 +120,42 @@ impl MockCmdBackend {
 #[cfg(any(test, feature = "test-support"))]
 impl CmdBackend for MockCmdBackend {
     fn execute_script(&self, cmd: &ScriptCommand) -> WinctlResult<ScriptStepResult> {
+        let call_idx = self
+            .script_call_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if *self.fail_script_on_call.lock().unwrap() == Some(call_idx) {
+            return Err(WinctlError::Io(std::io::Error::other(format!(
+                "mock injected script failure on step {call_idx} ('{}')",
+                cmd.verb_name()
+            ))));
+        }
         if let ScriptCommand::Shortcut { title, .. } = cmd {
             crate::script::validate_shortcut_title(title)?;
+        }
+        if self.apply_ini_to_disk.load(std::sync::atomic::Ordering::Relaxed) {
+            match cmd {
+                ScriptCommand::IniFile {
+                    op,
+                    file,
+                    section,
+                    key,
+                    value,
+                } => {
+                    crate::script::apply_ini_operation(*op, file, section, key.as_deref(), value.as_deref())?;
+                }
+                ScriptCommand::Shortcut {
+                    target, folder, title, ..
+                } => {
+                    let safe_title = crate::script::validate_shortcut_title(title)?;
+                    let dir = std::path::PathBuf::from(folder);
+                    if !dir.as_os_str().is_empty() {
+                        std::fs::create_dir_all(&dir)?;
+                    }
+                    let lnk_path = dir.join(format!("{safe_title}.lnk"));
+                    std::fs::write(&lnk_path, format!("MOCK_LNK:{target}\n"))?;
+                }
+                _ => {}
+            }
         }
         self.executed_scripts.lock().unwrap().push(cmd.verb_name().to_string());
         Ok(ScriptStepResult {
@@ -163,11 +208,39 @@ impl CmdBackend for MockCmdBackend {
     fn schedule_task(&self, req: &AtNowTaskRequest) -> WinctlResult<AtNowScheduleResult> {
         self.scheduled_requests.lock().unwrap().push(req.task_name.clone());
         let boundary = req.run_at.resolve_start_boundary(chrono::Local::now())?;
+        let mut tasks = self.tasks.lock().unwrap();
+        tasks.retain(|t| !(t.folder == req.folder_path && t.task_name.eq_ignore_ascii_case(&req.task_name)));
+        tasks.push(AtNowTaskInfo {
+            task_name: req.task_name.clone(),
+            folder: req.folder_path.clone(),
+            state: "Ready".to_string(),
+            enabled: true,
+            next_run: Some(boundary.clone()),
+            last_run: None,
+            last_result: 0,
+            command: req.command.clone(),
+        });
         Ok(AtNowScheduleResult {
             task_name: req.task_name.clone(),
             folder: req.folder_path.clone(),
             start_boundary: boundary,
             state: "Ready".to_string(),
         })
+    }
+
+    fn delete_scheduled_task(&self, folder: &str, task_name: &str) -> WinctlResult<()> {
+        let mut tasks = self.tasks.lock().unwrap();
+        let before_len = tasks.len();
+        tasks.retain(|t| !(t.folder == folder && t.task_name.eq_ignore_ascii_case(task_name)));
+        if tasks.len() == before_len {
+            return Err(WinctlError::InvalidInput(format!(
+                "scheduled task '{task_name}' in folder '{folder}' not found"
+            )));
+        }
+        self.deleted_tasks
+            .lock()
+            .unwrap()
+            .push((folder.to_string(), task_name.to_string()));
+        Ok(())
     }
 }

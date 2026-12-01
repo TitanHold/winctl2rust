@@ -7,7 +7,8 @@ use guap_table::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use winctl2rust_core::{
-    WinctlError, WinctlResult, dry_run_preview, record_and_attach_rollback_snapshot, validate_r4_compliance,
+    WinctlError, WinctlResult, dry_run_preview_with_snapshot, record_and_attach_rollback_snapshot,
+    validate_r4_compliance,
 };
 
 use crate::backend::CmdBackend;
@@ -197,22 +198,6 @@ impl ActionCommand for FromProcessAction {
             .map_err(|e| McpToolError::InvalidParams(format!("invalid cmd_from_proc request: {e}")))?;
         req.validate().map_err(McpToolError::from)?;
 
-        if dry_run {
-            return Ok(dry_run_preview(
-                self.command_id(),
-                "Preview PROC_THREAD_ATTRIBUTE_PARENT_PROCESS spawn without opening process or spawning",
-                json!({
-                    "parent_pid": req.parent_pid,
-                    "child_exe": req.child_exe,
-                    "command_line": req.build_command_line(),
-                    "working_dir": req.working_dir,
-                    "access_mask": format!("{PROCESS_CREATE_PROCESS_ACCESS:#06x} (PROCESS_CREATE_PROCESS)"),
-                    "creation_flags": format!("{EXTENDED_STARTUPINFO_PRESENT_FLAG:#010x} (EXTENDED_STARTUPINFO_PRESENT)"),
-                    "attribute": format!("{PROC_THREAD_ATTRIBUTE_PARENT_PROCESS_VALUE:#010x} (PROC_THREAD_ATTRIBUTE_PARENT_PROCESS)"),
-                }),
-            ));
-        }
-
         let parent_summary = self
             .backend
             .list_candidate_processes()
@@ -225,6 +210,32 @@ impl ActionCommand for FromProcessAction {
             "command_line": req.build_command_line(),
             "working_dir": req.working_dir,
         });
+
+        if dry_run {
+            let preview_snapshot = RollbackSnapshot::non_restorable(
+                self.command_id(),
+                format!("pid:{}:{}", req.parent_pid, req.child_exe),
+                before_state,
+                format!(
+                    "Parent-attributed process spawn of '{}' is irreversible; terminate child process manually if launched",
+                    req.child_exe
+                ),
+            );
+            return Ok(dry_run_preview_with_snapshot(
+                self.command_id(),
+                "Preview PROC_THREAD_ATTRIBUTE_PARENT_PROCESS spawn without opening process or spawning",
+                json!({
+                    "parent_pid": req.parent_pid,
+                    "child_exe": req.child_exe,
+                    "command_line": req.build_command_line(),
+                    "working_dir": req.working_dir,
+                    "access_mask": format!("{PROCESS_CREATE_PROCESS_ACCESS:#06x} (PROCESS_CREATE_PROCESS)"),
+                    "creation_flags": format!("{EXTENDED_STARTUPINFO_PRESENT_FLAG:#010x} (EXTENDED_STARTUPINFO_PRESENT)"),
+                    "attribute": format!("{PROC_THREAD_ATTRIBUTE_PARENT_PROCESS_VALUE:#010x} (PROC_THREAD_ATTRIBUTE_PARENT_PROCESS)"),
+                }),
+                preview_snapshot,
+            ));
+        }
 
         let res = self.backend.spawn_from_parent(&req).map_err(McpToolError::from)?;
         let snapshot = RollbackSnapshot::non_restorable(

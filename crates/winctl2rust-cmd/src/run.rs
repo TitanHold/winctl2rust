@@ -8,7 +8,8 @@ use guap_table::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use winctl2rust_core::{
-    WinctlError, WinctlResult, dry_run_preview, record_and_attach_rollback_snapshot, validate_r4_compliance,
+    WinctlError, WinctlResult, dry_run_preview_with_snapshot, record_and_attach_rollback_snapshot,
+    validate_r4_compliance,
 };
 
 use crate::backend::CmdBackend;
@@ -528,6 +529,31 @@ impl TableProvider for RunProfilesTableProvider {
     }
 }
 
+fn run_profile_input_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "profile": { "type": "object", "description": "LaunchProfile JSON object" },
+            "ini": { "type": "string", "description": "Launch profile INI/CFG text" },
+            "name": { "type": "string" },
+            "exe_path": { "type": "string" },
+            "args": { "type": "array", "items": { "type": "string" } },
+            "working_dir": { "type": "string" },
+            "run_as_mode": { "type": "string" },
+            "priority_class": { "type": "string" },
+            "affinity_mask": { "type": "integer", "minimum": 1 },
+            "window_state": { "type": "string" },
+            "env_overrides": { "type": "object", "additionalProperties": { "type": "string" } },
+            "inherit_env": { "type": "boolean" },
+            "compatibility_layer": { "type": "array", "items": { "type": "string" } },
+            "new_console": { "type": "boolean" },
+            "no_window": { "type": "boolean" },
+            "detached": { "type": "boolean" },
+            "wait_for_exit": { "type": "boolean" }
+        }
+    })
+}
+
 pub struct RunValidateAction;
 
 impl ActionCommand for RunValidateAction {
@@ -544,13 +570,7 @@ impl ActionCommand for RunValidateAction {
     }
 
     fn input_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "profile": { "type": "object", "description": "LaunchProfile JSON object" },
-                "ini": { "type": "string", "description": "Launch profile INI/CFG text" }
-            }
-        })
+        run_profile_input_schema()
     }
 
     fn execute(&self, args: &Value, _dry_run: bool) -> Result<Value, McpToolError> {
@@ -601,17 +621,20 @@ impl ActionCommand for RunLaunchAction {
     }
 
     fn input_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "profile": { "type": "object", "description": "LaunchProfile JSON object" },
-                "ini": { "type": "string", "description": "Launch profile INI/CFG text" }
-            }
-        })
+        run_profile_input_schema()
     }
 
     fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
         let profile = extract_profile(args)?;
+        let before_state = json!({
+            "exe_path": profile.exe_path,
+            "command_line": profile.build_command_line(),
+            "working_dir": profile.working_dir,
+            "run_as_mode": profile.run_as_mode,
+            "priority_class": profile.priority_class,
+            "window_state": profile.window_state,
+            "process_existed_before": false,
+        });
         if dry_run {
             let mut plan = json!({
                 "command_line": profile.build_command_line(),
@@ -633,22 +656,20 @@ impl ActionCommand for RunLaunchAction {
             } else {
                 plan["env_overrides_applied"] = json!(true);
             }
-            return Ok(dry_run_preview(
+            let preview_snapshot = RollbackSnapshot::non_restorable(
+                self.command_id(),
+                profile.exe_path,
+                before_state,
+                "Process launch is irreversible; terminate spawned process manually if launched",
+            );
+            return Ok(dry_run_preview_with_snapshot(
                 self.command_id(),
                 "Preview process launch without spawning process",
                 plan,
+                preview_snapshot,
             ));
         }
 
-        let before_state = json!({
-            "exe_path": profile.exe_path,
-            "command_line": profile.build_command_line(),
-            "working_dir": profile.working_dir,
-            "run_as_mode": profile.run_as_mode,
-            "priority_class": profile.priority_class,
-            "window_state": profile.window_state,
-            "process_existed_before": false,
-        });
         let res = self.backend.launch_process(&profile).map_err(McpToolError::from)?;
         let restore_hint = match res.pid {
             Some(pid) => format!(
@@ -674,18 +695,34 @@ impl ActionCommand for RunLaunchAction {
     }
 }
 
+fn strip_null_object_entries(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let filtered = map
+                .iter()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            Value::Object(filtered)
+        }
+        other => other.clone(),
+    }
+}
+
 fn extract_profile(args: &Value) -> Result<LaunchProfile, McpToolError> {
     if let Some(ini) = args.get("ini").and_then(Value::as_str) {
         return parse_profile_ini(ini).map_err(McpToolError::from);
     }
-    if let Some(profile_val) = args.get("profile") {
-        let profile: LaunchProfile = serde_json::from_value(profile_val.clone())
+    if let Some(profile_val) = args.get("profile").filter(|v| !v.is_null()) {
+        let cleaned = strip_null_object_entries(profile_val);
+        let profile: LaunchProfile = serde_json::from_value(cleaned)
             .map_err(|e| McpToolError::InvalidParams(format!("invalid 'profile' object: {e}")))?;
         profile.validate().map_err(McpToolError::from)?;
         return Ok(profile);
     }
-    if args.get("exe_path").is_some() {
-        let profile: LaunchProfile = serde_json::from_value(args.clone())
+    if args.get("exe_path").is_some_and(|v| !v.is_null()) {
+        let cleaned = strip_null_object_entries(args);
+        let profile: LaunchProfile = serde_json::from_value(cleaned)
             .map_err(|e| McpToolError::InvalidParams(format!("invalid launch profile fields: {e}")))?;
         profile.validate().map_err(McpToolError::from)?;
         return Ok(profile);

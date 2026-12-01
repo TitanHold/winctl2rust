@@ -1161,6 +1161,21 @@ impl CmdBackend for Win32CmdBackend {
             state,
         })
     }
+
+    fn delete_scheduled_task(&self, folder_path: &str, task_name: &str) -> WinctlResult<()> {
+        let _com = ComApartmentGuard::init(true)?;
+        let service: ITaskService = unsafe { CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|e| map_win32_err(e, "CoCreateInstance(TaskScheduler)"))?;
+        let empty = OwnedVariant::empty();
+        unsafe { service.Connect(empty.as_ref(), empty.as_ref(), empty.as_ref(), empty.as_ref()) }
+            .map_err(|e| map_win32_err(e, "ITaskService::Connect"))?;
+
+        let folder = unsafe { service.GetFolder(&BSTR::from(folder_path)) }
+            .map_err(|e| map_win32_err(e, "ITaskService::GetFolder"))?;
+        unsafe { folder.DeleteTask(&BSTR::from(task_name), 0) }
+            .map_err(|e| map_win32_err(e, "ITaskFolder::DeleteTask"))?;
+        Ok(())
+    }
 }
 
 fn wait_and_read_exit_code(handle: HANDLE) -> Option<u32> {

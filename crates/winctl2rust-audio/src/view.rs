@@ -6,9 +6,13 @@ use guap_table::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use winctl2rust_core::{WinctlError, dry_run_preview, record_and_attach_rollback_snapshot, validate_r4_compliance};
+use winctl2rust_core::{
+    WinctlError, dry_run_preview_with_snapshot, record_and_attach_rollback_snapshot, validate_r4_compliance,
+};
 
-use crate::backend::{AudioBackend, AudioEndpointItem, DefaultRole, MuteAction, resolve_audio_target};
+use crate::backend::{
+    AudioBackend, AudioDeviceState, AudioEndpointItem, DefaultRole, MuteAction, resolve_audio_target,
+};
 
 pub fn audio_view_schema() -> TableSchema {
     TableSchema::new(
@@ -176,19 +180,25 @@ impl AudioViewControlAction {
             .as_ref()
             .map(|i| i.item_id.clone())
             .unwrap_or_else(|| target.to_string());
+        let restorable = action_norm != "set_app_default" && prev_item.is_some();
+        let hint = if action_norm == "set_app_default" {
+            "Per-application default audio routing cannot be automatically queried or reverted".to_string()
+        } else {
+            format!(
+                "Restore audio target '{target_id}' from captured before_state.previous_item via audio_view_control"
+            )
+        };
         RollbackSnapshot::new(
             self.command_id(),
-            target_id.clone(),
+            target_id,
             json!({
                 "action": action_norm,
                 "requested_target": target,
                 "previous_item": prev_item,
                 "previous_default_endpoints": prev_defaults,
             }),
-            format!(
-                "Restore audio target '{target_id}' from captured before_state.previous_item via audio_view_control"
-            ),
-            true,
+            hint,
+            restorable,
         )
     }
 }
@@ -235,6 +245,164 @@ impl ActionCommand for AudioViewControlAction {
         })
     }
 
+    fn supports_rollback(&self) -> bool {
+        true
+    }
+
+    fn rollback(&self, snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, McpToolError> {
+        if snapshot.action != self.command_id() {
+            return Err(McpToolError::InvalidParams(format!(
+                "snapshot action '{}' does not match '{}'",
+                snapshot.action,
+                self.command_id()
+            )));
+        }
+        if !snapshot.restorable {
+            return Err(McpToolError::InvalidParams(format!(
+                "rollback snapshot '{}' for '{}' is not restorable",
+                snapshot.snapshot_id, snapshot.action
+            )));
+        }
+        let action_norm = snapshot
+            .before_state
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or_else(|| McpToolError::InvalidParams("snapshot missing 'before_state.action'".to_string()))?;
+        let prev_val = snapshot
+            .before_state
+            .get("previous_item")
+            .cloned()
+            .filter(|v| !v.is_null())
+            .ok_or_else(|| McpToolError::InvalidParams("snapshot missing 'before_state.previous_item'".to_string()))?;
+        let prev: AudioEndpointItem = serde_json::from_value(prev_val)
+            .map_err(|e| McpToolError::InvalidParams(format!("invalid 'previous_item': {e}")))?;
+
+        let current_items = self.backend.list_audio_items().map_err(McpToolError::from)?;
+        let current_item = current_items.iter().find(|i| i.item_id == prev.item_id).cloned();
+
+        if dry_run {
+            return Ok(json!({
+                "dry_run": true,
+                "applied": false,
+                "rolled_back": false,
+                "action": self.command_id(),
+                "snapshot_id": snapshot.snapshot_id,
+                "target": snapshot.target,
+                "plan": {
+                    "sub_action": action_norm,
+                    "item_id": prev.item_id,
+                    "current_item": current_item,
+                    "previous_item": prev,
+                }
+            }));
+        }
+
+        let restored = match action_norm {
+            "set_volume" => {
+                let snap = self
+                    .backend
+                    .set_volume_scalar(&prev.item_id, prev.volume_percent / 100.0)
+                    .map_err(McpToolError::from)?;
+                json!({ "sub_action": action_norm, "snapshot": snap })
+            }
+            "set_channel_volumes" => {
+                let scalars: Vec<f32> = prev.channel_volumes.iter().map(|v| v / 100.0).collect();
+                let snap = if scalars.is_empty() {
+                    self.backend
+                        .set_volume_scalar(&prev.item_id, prev.volume_percent / 100.0)
+                        .map_err(McpToolError::from)?
+                } else {
+                    self.backend
+                        .set_channel_volumes(&prev.item_id, &scalars)
+                        .map_err(McpToolError::from)?
+                };
+                json!({ "sub_action": action_norm, "snapshot": snap })
+            }
+            "set_volume_db" => {
+                let snap = self
+                    .backend
+                    .set_volume_db(&prev.item_id, prev.volume_db)
+                    .map_err(McpToolError::from)?;
+                json!({ "sub_action": action_norm, "snapshot": snap })
+            }
+            "set_mute" => {
+                let mode = if prev.muted {
+                    MuteAction::Mute
+                } else {
+                    MuteAction::Unmute
+                };
+                let snap = self.backend.set_mute(&prev.item_id, mode).map_err(McpToolError::from)?;
+                json!({ "sub_action": action_norm, "snapshot": snap })
+            }
+            "enable" | "disable" => {
+                let enabled = prev.state != AudioDeviceState::Disabled;
+                self.backend
+                    .set_endpoint_enabled(&prev.item_id, enabled)
+                    .map_err(McpToolError::from)?;
+                json!({ "sub_action": action_norm, "item_id": prev.item_id, "enabled": enabled })
+            }
+            "set_default" => {
+                let prev_defaults = snapshot
+                    .before_state
+                    .get("previous_default_endpoints")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        McpToolError::InvalidParams("snapshot missing 'previous_default_endpoints'".to_string())
+                    })?;
+                let mut restored_routes = Vec::new();
+                for entry in prev_defaults {
+                    let dir: crate::backend::AudioDirection = entry
+                        .get("direction")
+                        .cloned()
+                        .ok_or_else(|| McpToolError::InvalidParams("default endpoint missing 'direction'".to_string()))
+                        .and_then(|v| {
+                            serde_json::from_value(v)
+                                .map_err(|e| McpToolError::InvalidParams(format!("invalid 'direction': {e}")))
+                        })?;
+                    if dir != prev.direction {
+                        continue;
+                    }
+                    let def_id = entry
+                        .get("item_id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| McpToolError::InvalidParams("default endpoint missing 'item_id'".to_string()))?;
+                    let roles: Vec<DefaultRole> = entry
+                        .get("default_roles")
+                        .cloned()
+                        .ok_or_else(|| {
+                            McpToolError::InvalidParams("default endpoint missing 'default_roles'".to_string())
+                        })
+                        .and_then(|v| {
+                            serde_json::from_value(v)
+                                .map_err(|e| McpToolError::InvalidParams(format!("invalid 'default_roles': {e}")))
+                        })?;
+                    if !roles.is_empty() {
+                        self.backend
+                            .set_default_endpoint(def_id, &roles)
+                            .map_err(McpToolError::from)?;
+                        restored_routes.push(json!({ "item_id": def_id, "roles": roles }));
+                    }
+                }
+                json!({ "sub_action": action_norm, "restored_defaults": restored_routes })
+            }
+            other => {
+                return Err(McpToolError::InvalidParams(format!(
+                    "audio_view_control sub-action '{other}' does not support automated rollback"
+                )));
+            }
+        };
+
+        Ok(json!({
+            "dry_run": false,
+            "applied": true,
+            "rolled_back": true,
+            "action": self.command_id(),
+            "snapshot_id": snapshot.snapshot_id,
+            "target": snapshot.target,
+            "restored": restored,
+        }))
+    }
+
     fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
         let req: AudioViewControlRequest = serde_json::from_value(args.clone())
             .map_err(|e| McpToolError::InvalidParams(format!("invalid audio_view_control request: {e}")))?;
@@ -259,14 +427,15 @@ impl ActionCommand for AudioViewControlAction {
                         "volume_percent {pct} out of range 0.0..=100.0"
                     ))));
                 }
+                let snapshot = self.capture_before_snapshot(&action_norm, &req.target);
                 if dry_run {
-                    return Ok(dry_run_preview(
+                    return Ok(dry_run_preview_with_snapshot(
                         self.command_id(),
                         "Preview CoreAudio volume update without modifying endpoint/session",
                         json!({ "action": "set_volume", "target": req.target, "volume_percent": pct }),
+                        snapshot,
                     ));
                 }
-                let snapshot = self.capture_before_snapshot(&action_norm, &req.target);
                 let snap = self
                     .backend
                     .set_volume_scalar(&req.target, pct / 100.0)
@@ -286,14 +455,15 @@ impl ActionCommand for AudioViewControlAction {
                         "channel_volumes must be a non-empty array of values in 0.0..=100.0".to_string(),
                     )));
                 }
+                let snapshot = self.capture_before_snapshot(&action_norm, &req.target);
                 if dry_run {
-                    return Ok(dry_run_preview(
+                    return Ok(dry_run_preview_with_snapshot(
                         self.command_id(),
                         "Preview per-channel CoreAudio volume update",
                         json!({ "action": "set_channel_volumes", "target": req.target, "channel_volumes": chs }),
+                        snapshot,
                     ));
                 }
-                let snapshot = self.capture_before_snapshot(&action_norm, &req.target);
                 let scalars: Vec<f32> = chs.iter().map(|v| v / 100.0).collect();
                 let snap = self
                     .backend
@@ -314,14 +484,15 @@ impl ActionCommand for AudioViewControlAction {
                         "volume_db must be finite".to_string(),
                     )));
                 }
+                let snapshot = self.capture_before_snapshot(&action_norm, &req.target);
                 if dry_run {
-                    return Ok(dry_run_preview(
+                    return Ok(dry_run_preview_with_snapshot(
                         self.command_id(),
                         "Preview CoreAudio decibel volume update",
                         json!({ "action": "set_volume_db", "target": req.target, "volume_db": db }),
+                        snapshot,
                     ));
                 }
-                let snapshot = self.capture_before_snapshot(&action_norm, &req.target);
                 let snap = self
                     .backend
                     .set_volume_db(&req.target, db)
@@ -335,14 +506,15 @@ impl ActionCommand for AudioViewControlAction {
             "set_mute" => {
                 let mode_str = req.mute_mode.as_deref().unwrap_or("toggle");
                 let mode = MuteAction::parse_str(mode_str).map_err(McpToolError::from)?;
+                let snapshot = self.capture_before_snapshot(&action_norm, &req.target);
                 if dry_run {
-                    return Ok(dry_run_preview(
+                    return Ok(dry_run_preview_with_snapshot(
                         self.command_id(),
                         "Preview CoreAudio mute state update",
                         json!({ "action": "set_mute", "target": req.target, "mute_mode": mode }),
+                        snapshot,
                     ));
                 }
-                let snapshot = self.capture_before_snapshot(&action_norm, &req.target);
                 let snap = self.backend.set_mute(&req.target, mode).map_err(McpToolError::from)?;
                 record_and_attach_rollback_snapshot(
                     &self.rollback_store,
@@ -352,14 +524,15 @@ impl ActionCommand for AudioViewControlAction {
             }
             "set_default" => {
                 let roles = parse_roles_opt(req.roles.as_deref())?;
+                let snapshot = self.capture_before_snapshot(&action_norm, &req.target);
                 if dry_run {
-                    return Ok(dry_run_preview(
+                    return Ok(dry_run_preview_with_snapshot(
                         self.command_id(),
                         "Preview IPolicyConfig::SetDefaultEndpoint switch",
                         json!({ "action": "set_default", "target": req.target, "roles": roles }),
+                        snapshot,
                     ));
                 }
-                let snapshot = self.capture_before_snapshot(&action_norm, &req.target);
                 self.backend
                     .set_default_endpoint(&req.target, &roles)
                     .map_err(McpToolError::from)?;
@@ -371,14 +544,15 @@ impl ActionCommand for AudioViewControlAction {
             }
             "enable" | "disable" => {
                 let enabled = action_norm == "enable";
+                let snapshot = self.capture_before_snapshot(&action_norm, &req.target);
                 if dry_run {
-                    return Ok(dry_run_preview(
+                    return Ok(dry_run_preview_with_snapshot(
                         self.command_id(),
                         "Preview IPolicyConfig::SetEndpointVisibility",
                         json!({ "action": action_norm, "target": req.target, "enabled": enabled }),
+                        snapshot,
                     ));
                 }
-                let snapshot = self.capture_before_snapshot(&action_norm, &req.target);
                 self.backend
                     .set_endpoint_enabled(&req.target, enabled)
                     .map_err(McpToolError::from)?;
@@ -396,14 +570,15 @@ impl ActionCommand for AudioViewControlAction {
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| McpToolError::InvalidParams("set_app_default requires 'app_target'".to_string()))?;
                 let roles = parse_roles_opt(req.roles.as_deref())?;
+                let snapshot = self.capture_before_snapshot(&action_norm, &req.target);
                 if dry_run {
-                    return Ok(dry_run_preview(
+                    return Ok(dry_run_preview_with_snapshot(
                         self.command_id(),
                         "Preview per-application default audio endpoint routing",
                         json!({ "action": "set_app_default", "target": req.target, "app_target": app, "roles": roles }),
+                        snapshot,
                     ));
                 }
-                let snapshot = self.capture_before_snapshot(&action_norm, &req.target);
                 self.backend
                     .set_app_default_device(app, &req.target, &roles)
                     .map_err(McpToolError::from)?;

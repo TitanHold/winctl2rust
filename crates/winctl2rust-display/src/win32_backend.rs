@@ -37,8 +37,8 @@ use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR};
 
 use crate::backend::{
     DdcMonitorSnapshot, DdcSetVcpRequest, DdcSetVcpResult, DdcVcpReading, DisplayBackend, MonitorApplyOp,
-    MonitorApplyResult, MonitorOrientation, MonitorTopologyInfo, RawEdidEntry, resolve_monitor_index,
-    topology_to_config_entries,
+    MonitorApplyResult, MonitorConfigEntry, MonitorConfigProfile, MonitorOrientation, MonitorTopologyInfo,
+    RawEdidEntry, apply_staged_display_sequence, resolve_monitor_index, topology_to_config_entries,
 };
 use crate::ddc::{parse_capabilities_string, vcp_code_info};
 
@@ -556,28 +556,41 @@ impl DisplayBackend for Win32DisplayBackend {
                 }
                 let shift_x = target_mon.position_x;
                 let shift_y = target_mon.position_y;
+                let target_device_name = target_mon.device_name.clone();
+                let prior_profile = MonitorConfigProfile {
+                    monitors: topology_to_config_entries(&monitors),
+                };
+                let active_monitors: Vec<&MonitorTopologyInfo> = monitors.iter().filter(|m| m.active).collect();
 
-                for m in monitors.iter().filter(|m| m.active) {
-                    let dev_h = HSTRING::from(m.device_name.as_str());
-                    let mut dm = current_devmode_for_device(&m.device_name)?;
-                    dm.dmFields |= DM_POSITION;
-                    dm.Anonymous1.Anonymous2.dmPosition = POINTL {
-                        x: m.position_x - shift_x,
-                        y: m.position_y - shift_y,
-                    };
-                    let mut flags = CDS_UPDATEREGISTRY | CDS_NORESET;
-                    if m.device_name.eq_ignore_ascii_case(&target_mon.device_name) {
-                        flags |= CDS_SET_PRIMARY;
-                    }
-                    let rc = unsafe { ChangeDisplaySettingsExW(PCWSTR(dev_h.as_ptr()), Some(&dm), None, flags, None) };
-                    restart_required |= map_disp_change(rc, "ChangeDisplaySettingsExW(SetPrimary stage)")?;
-                }
-                let commit = unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None) };
-                restart_required |= map_disp_change(commit, "ChangeDisplaySettingsExW(SetPrimary commit)")?;
+                restart_required |= apply_staged_display_sequence(
+                    &mut (),
+                    &active_monitors,
+                    |_, _, m| {
+                        let dev_h = HSTRING::from(m.device_name.as_str());
+                        let mut dm = current_devmode_for_device(&m.device_name)?;
+                        dm.dmFields |= DM_POSITION;
+                        dm.Anonymous1.Anonymous2.dmPosition = POINTL {
+                            x: m.position_x - shift_x,
+                            y: m.position_y - shift_y,
+                        };
+                        let mut flags = CDS_UPDATEREGISTRY | CDS_NORESET;
+                        if m.device_name.eq_ignore_ascii_case(&target_device_name) {
+                            flags |= CDS_SET_PRIMARY;
+                        }
+                        let rc =
+                            unsafe { ChangeDisplaySettingsExW(PCWSTR(dev_h.as_ptr()), Some(&dm), None, flags, None) };
+                        map_disp_change(rc, "ChangeDisplaySettingsExW(SetPrimary stage)")
+                    },
+                    |_| {
+                        let commit = unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None) };
+                        map_disp_change(commit, "ChangeDisplaySettingsExW(SetPrimary commit)")
+                    },
+                    |_| apply_monitor_profile_win32(&prior_profile).map(|_| ()),
+                )?;
                 (
                     "set_primary".to_string(),
-                    target_mon.device_name.clone(),
-                    format!("Set {} as primary monitor", target_mon.device_name),
+                    target_device_name.clone(),
+                    format!("Set {target_device_name} as primary monitor"),
                 )
             }
             MonitorApplyOp::Enable { target } => {
@@ -769,38 +782,19 @@ impl DisplayBackend for Win32DisplayBackend {
                         "monitor profile must include at least one active monitor".to_string(),
                     ));
                 }
-                for entry in &profile.monitors {
-                    let dev_h = HSTRING::from(entry.name.as_str());
-                    let mut dm = current_devmode_for_device(&entry.name).unwrap_or_else(|_| {
-                        let mut d: DEVMODEW = unsafe { zeroed() };
-                        d.dmSize = size_of::<DEVMODEW>() as u16;
-                        d
-                    });
-                    dm.dmFields |= DM_POSITION
-                        | DM_DISPLAYORIENTATION
-                        | DM_PELSWIDTH
-                        | DM_PELSHEIGHT
-                        | DM_BITSPERPEL
-                        | DM_DISPLAYFREQUENCY;
-                    dm.Anonymous1.Anonymous2.dmPosition = POINTL {
-                        x: entry.position_x,
-                        y: entry.position_y,
-                    };
-                    dm.Anonymous1.Anonymous2.dmDisplayOrientation = dmdo_from_orientation(entry.orientation);
-                    dm.dmPelsWidth = if entry.active { entry.width } else { 0 };
-                    dm.dmPelsHeight = if entry.active { entry.height } else { 0 };
-                    dm.dmBitsPerPel = entry.bpp;
-                    dm.dmDisplayFrequency = entry.display_frequency;
-
-                    let mut flags = CDS_UPDATEREGISTRY | CDS_NORESET;
-                    if entry.primary && entry.active {
-                        flags |= CDS_SET_PRIMARY;
-                    }
-                    let rc = unsafe { ChangeDisplaySettingsExW(PCWSTR(dev_h.as_ptr()), Some(&dm), None, flags, None) };
-                    restart_required |= map_disp_change(rc, "ChangeDisplaySettingsExW(LoadConfig stage)")?;
-                }
-                let commit = unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None) };
-                restart_required |= map_disp_change(commit, "ChangeDisplaySettingsExW(LoadConfig commit)")?;
+                let prior_profile = MonitorConfigProfile {
+                    monitors: topology_to_config_entries(&monitors),
+                };
+                restart_required |= apply_staged_display_sequence(
+                    &mut (),
+                    &profile.monitors,
+                    |_, _, entry| stage_monitor_entry_win32(entry, "ChangeDisplaySettingsExW(LoadConfig stage)"),
+                    |_| {
+                        let commit = unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None) };
+                        map_disp_change(commit, "ChangeDisplaySettingsExW(LoadConfig commit)")
+                    },
+                    |_| apply_monitor_profile_win32(&prior_profile).map(|_| ()),
+                )?;
                 (
                     "load_config".to_string(),
                     "profile".to_string(),
@@ -1083,4 +1077,41 @@ impl DisplayBackend for Win32DisplayBackend {
             req.monitor
         )))
     }
+}
+
+fn stage_monitor_entry_win32(entry: &MonitorConfigEntry, context: &str) -> WinctlResult<bool> {
+    let dev_h = HSTRING::from(entry.name.as_str());
+    let mut dm = current_devmode_for_device(&entry.name).unwrap_or_else(|_| {
+        let mut d: DEVMODEW = unsafe { zeroed() };
+        d.dmSize = size_of::<DEVMODEW>() as u16;
+        d
+    });
+    dm.dmFields |=
+        DM_POSITION | DM_DISPLAYORIENTATION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+    dm.Anonymous1.Anonymous2.dmPosition = POINTL {
+        x: entry.position_x,
+        y: entry.position_y,
+    };
+    dm.Anonymous1.Anonymous2.dmDisplayOrientation = dmdo_from_orientation(entry.orientation);
+    dm.dmPelsWidth = if entry.active { entry.width } else { 0 };
+    dm.dmPelsHeight = if entry.active { entry.height } else { 0 };
+    dm.dmBitsPerPel = entry.bpp;
+    dm.dmDisplayFrequency = entry.display_frequency;
+
+    let mut flags = CDS_UPDATEREGISTRY | CDS_NORESET;
+    if entry.primary && entry.active {
+        flags |= CDS_SET_PRIMARY;
+    }
+    let rc = unsafe { ChangeDisplaySettingsExW(PCWSTR(dev_h.as_ptr()), Some(&dm), None, flags, None) };
+    map_disp_change(rc, context)
+}
+
+fn apply_monitor_profile_win32(profile: &MonitorConfigProfile) -> WinctlResult<bool> {
+    let mut restart_required = false;
+    for entry in &profile.monitors {
+        restart_required |= stage_monitor_entry_win32(entry, "ChangeDisplaySettingsExW(Rollback stage)")?;
+    }
+    let commit = unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None) };
+    restart_required |= map_disp_change(commit, "ChangeDisplaySettingsExW(Rollback commit)")?;
+    Ok(restart_required)
 }

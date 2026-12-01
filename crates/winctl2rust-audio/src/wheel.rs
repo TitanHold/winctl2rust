@@ -7,10 +7,14 @@ use guap_table::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use winctl2rust_core::{
-    WinctlError, WinctlResult, dry_run_preview, record_and_attach_rollback_snapshot, validate_r4_compliance,
+    WinctlError, WinctlResult, dry_run_preview_with_snapshot, record_and_attach_rollback_snapshot,
+    validate_r4_compliance,
 };
 
-use crate::backend::{AudioBackend, ListenerOptions, PointerWheelEvent, ScreenEdgeKind, WheelCondition, WheelRule};
+use crate::backend::{
+    AudioBackend, ListenerOptions, MuteAction, PointerWheelEvent, ScreenEdgeKind, WheelCondition, WheelRule,
+    resolve_audio_target,
+};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WheelEvalMatch {
@@ -341,7 +345,7 @@ impl WheelAction {
         &self.rollback_store
     }
 
-    fn capture_endpoints_before(&self, mode: &str) -> RollbackSnapshot {
+    fn capture_endpoints_before(&self, mode: &str, restorable: bool) -> RollbackSnapshot {
         let endpoints: Vec<Value> = self
             .backend
             .list_audio_items()
@@ -364,7 +368,7 @@ impl WheelAction {
                 "endpoints_before": endpoints,
             }),
             "Restore affected audio endpoint volumes to captured before_state.endpoints_before via audio_view_control",
-            true,
+            restorable,
         )
     }
 }
@@ -401,6 +405,111 @@ impl ActionCommand for WheelAction {
         })
     }
 
+    fn supports_rollback(&self) -> bool {
+        true
+    }
+
+    fn rollback(&self, snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, McpToolError> {
+        if snapshot.action != self.command_id() {
+            return Err(McpToolError::InvalidParams(format!(
+                "snapshot action '{}' does not match '{}'",
+                snapshot.action,
+                self.command_id()
+            )));
+        }
+        if !snapshot.restorable {
+            return Err(McpToolError::InvalidParams(format!(
+                "rollback snapshot '{}' for '{}' is not restorable",
+                snapshot.snapshot_id, snapshot.action
+            )));
+        }
+        let endpoints = snapshot
+            .before_state
+            .get("endpoints_before")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                McpToolError::InvalidParams("snapshot missing 'before_state.endpoints_before' array".to_string())
+            })?;
+
+        let current_items = self.backend.list_audio_items().map_err(McpToolError::from)?;
+
+        if dry_run {
+            let plan: Vec<Value> = endpoints
+                .iter()
+                .filter_map(|ep| {
+                    let id = ep.get("item_id").and_then(Value::as_str)?;
+                    let prev_pct = ep.get("volume_percent").and_then(Value::as_f64)?;
+                    let prev_muted = ep.get("muted").and_then(Value::as_bool)?;
+                    let cur = current_items.iter().find(|i| i.item_id == id);
+                    Some(json!({
+                        "item_id": id,
+                        "current_volume_percent": cur.map(|c| c.volume_percent),
+                        "restore_volume_percent": prev_pct,
+                        "current_muted": cur.map(|c| c.muted),
+                        "restore_muted": prev_muted,
+                    }))
+                })
+                .collect();
+            return Ok(json!({
+                "dry_run": true,
+                "applied": false,
+                "rolled_back": false,
+                "action": self.command_id(),
+                "snapshot_id": snapshot.snapshot_id,
+                "target": snapshot.target,
+                "plan": plan,
+            }));
+        }
+
+        let mut restored = Vec::new();
+        for ep in endpoints {
+            let id = ep
+                .get("item_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| McpToolError::InvalidParams("endpoints_before entry missing 'item_id'".to_string()))?;
+            if !current_items.iter().any(|i| i.item_id == id) {
+                continue;
+            }
+            let prev_pct = ep.get("volume_percent").and_then(Value::as_f64).ok_or_else(|| {
+                McpToolError::InvalidParams("endpoints_before entry missing 'volume_percent'".to_string())
+            })? as f32;
+            let prev_muted = ep
+                .get("muted")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| McpToolError::InvalidParams("endpoints_before entry missing 'muted'".to_string()))?;
+            let vol_snap = self
+                .backend
+                .set_volume_scalar(id, prev_pct / 100.0)
+                .map_err(McpToolError::from)?;
+            let mute_snap = self
+                .backend
+                .set_mute(
+                    id,
+                    if prev_muted {
+                        MuteAction::Mute
+                    } else {
+                        MuteAction::Unmute
+                    },
+                )
+                .map_err(McpToolError::from)?;
+            restored.push(json!({
+                "item_id": id,
+                "volume_percent": vol_snap.volume_percent,
+                "muted": mute_snap.muted,
+            }));
+        }
+
+        Ok(json!({
+            "dry_run": false,
+            "applied": !restored.is_empty(),
+            "rolled_back": true,
+            "action": self.command_id(),
+            "snapshot_id": snapshot.snapshot_id,
+            "target": snapshot.target,
+            "restored": restored,
+        }))
+    }
+
     fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
         let req: WheelRequest = serde_json::from_value(args.clone())
             .map_err(|e| McpToolError::InvalidParams(format!("invalid audio_wheel request: {e}")))?;
@@ -411,54 +520,91 @@ impl ActionCommand for WheelAction {
 
         let mode = req.mode.trim().to_ascii_lowercase();
         match mode.as_str() {
-            "validate_rules" => Ok(json!({
-                "dry_run": dry_run,
-                "applied": false,
-                "valid": true,
-                "rule_count": rules.len(),
-            })),
+            "validate_rules" => {
+                let mut out = json!({
+                    "dry_run": dry_run,
+                    "applied": false,
+                    "valid": true,
+                    "rule_count": rules.len(),
+                });
+                if dry_run {
+                    let preview_snapshot = RollbackSnapshot::non_restorable(
+                        self.command_id(),
+                        "audio_wheel:validate_rules",
+                        json!({ "mode": "validate_rules", "rule_count": rules.len() }),
+                        "Rule validation only; no audio state modified",
+                    );
+                    out["rollback_snapshot"] = serde_json::to_value(preview_snapshot).unwrap_or(Value::Null);
+                }
+                Ok(out)
+            }
             "evaluate_events" | "apply_rule" => {
                 let init_vol = req.initial_volume_percent.unwrap_or(50.0);
                 let matches = evaluate_event_stream(&rules, &req.events, init_vol);
                 let should_apply = mode == "apply_rule" || req.apply_to_backend;
-                if dry_run || !should_apply {
-                    return Ok(if dry_run {
-                        dry_run_preview(
-                            self.command_id(),
-                            "Preview wheel volume rule evaluation without mutating CoreAudio endpoints",
-                            json!({
-                                "mode": mode,
-                                "initial_volume_percent": init_vol,
-                                "matches": matches,
-                            }),
-                        )
-                    } else {
+                if dry_run {
+                    let preview_snapshot = self.capture_endpoints_before(&mode, should_apply && !matches.is_empty());
+                    return Ok(dry_run_preview_with_snapshot(
+                        self.command_id(),
+                        "Preview wheel volume rule evaluation without mutating CoreAudio endpoints",
                         json!({
-                            "dry_run": false,
-                            "applied": false,
+                            "mode": mode,
+                            "initial_volume_percent": init_vol,
                             "matches": matches,
-                        })
-                    });
+                        }),
+                        preview_snapshot,
+                    ));
+                }
+                if !should_apply {
+                    return Ok(json!({
+                        "dry_run": false,
+                        "applied": false,
+                        "matches": matches,
+                    }));
                 }
 
-                let snapshot = self.capture_endpoints_before(&mode);
+                let snapshot = self.capture_endpoints_before(&mode, true);
                 let mut applied_results = Vec::new();
+                let mut rollback_steps: Vec<(String, f32)> = Vec::new();
                 for m in &matches {
                     let target = if m.target_device.is_empty() {
                         "DefaultRenderDevice"
                     } else {
                         m.target_device.as_str()
                     };
-                    let snap = self
+                    let pre_target = self
                         .backend
-                        .set_volume_scalar(target, m.new_percent / 100.0)
-                        .map_err(McpToolError::from)?;
-                    applied_results.push(json!({
-                        "rule_id": m.rule_id,
-                        "target_device": target,
-                        "new_percent": snap.volume_percent,
-                        "muted": snap.muted,
-                    }));
+                        .list_audio_items()
+                        .ok()
+                        .and_then(|items| resolve_audio_target(&items, target).ok().cloned());
+                    match self.backend.set_volume_scalar(target, m.new_percent / 100.0) {
+                        Ok(snap) => {
+                            if let Some(prev) = pre_target {
+                                rollback_steps.push((prev.item_id, prev.volume_percent));
+                            }
+                            applied_results.push(json!({
+                                "rule_id": m.rule_id,
+                                "target_device": target,
+                                "new_percent": snap.volume_percent,
+                                "muted": snap.muted,
+                            }));
+                        }
+                        Err(err) => {
+                            let mut revert_errors = Vec::new();
+                            for (prev_id, prev_pct) in rollback_steps.into_iter().rev() {
+                                if let Err(rb_err) = self.backend.set_volume_scalar(&prev_id, prev_pct / 100.0) {
+                                    revert_errors.push(format!("{prev_id}: {rb_err}"));
+                                }
+                            }
+                            if revert_errors.is_empty() {
+                                return Err(McpToolError::from(err));
+                            }
+                            return Err(McpToolError::ExecutionFailed(format!(
+                                "{err}; mid-flight audio_wheel rollback errors: {}",
+                                revert_errors.join("; ")
+                            )));
+                        }
+                    }
                 }
                 record_and_attach_rollback_snapshot(
                     &self.rollback_store,
@@ -477,7 +623,8 @@ impl ActionCommand for WheelAction {
                     max_events: req.max_events.unwrap_or(16).clamp(1, 1000),
                 };
                 if dry_run {
-                    return Ok(dry_run_preview(
+                    let preview_snapshot = self.capture_endpoints_before(&mode, true);
+                    return Ok(dry_run_preview_with_snapshot(
                         self.command_id(),
                         "Preview in-process WM_INPUT wheel listener startup",
                         json!({
@@ -486,9 +633,10 @@ impl ActionCommand for WheelAction {
                             "max_events": opts.max_events,
                             "rule_count": rules.len(),
                         }),
+                        preview_snapshot,
                     ));
                 }
-                let snapshot = self.capture_endpoints_before(&mode);
+                let snapshot = self.capture_endpoints_before(&mode, true);
                 let results = self
                     .backend
                     .run_wheel_listener(&rules, &opts)

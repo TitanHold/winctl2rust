@@ -1697,28 +1697,48 @@ impl DesktopBackend for Win32DesktopBackend {
     }
 
     fn set_clipboard_payload(&self, format_id: u32, payload: &[u8]) -> WinctlResult<ClipboardControlResult> {
+        self.set_clipboard_formats(&[(format_id, payload.to_vec())])
+    }
+
+    fn set_clipboard_formats(&self, formats: &[(u32, Vec<u8>)]) -> WinctlResult<ClipboardControlResult> {
+        if formats.is_empty() {
+            return self.clear_clipboard();
+        }
         let _clip = OwnedClipboard::open(None)?;
         unsafe { EmptyClipboard() }.map_err(|e| map_win32_err(e, "EmptyClipboard"))?;
-        let alloc_size = payload.len().max(1);
-        let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, alloc_size) }.map_err(|e| map_win32_err(e, "GlobalAlloc"))?;
-        let mut alloc_guard = OwnedGlobalAlloc(Some(hmem));
-        {
-            let lock = OwnedGlobalLock::lock(hmem)?;
-            if !payload.is_empty() {
-                unsafe {
-                    copy_nonoverlapping(payload.as_ptr(), lock.ptr.cast_mut().cast::<u8>(), payload.len());
+        let mut total_bytes = 0u64;
+        for (format_id, payload) in formats {
+            let alloc_size = payload.len().max(1);
+            let hmem =
+                unsafe { GlobalAlloc(GMEM_MOVEABLE, alloc_size) }.map_err(|e| map_win32_err(e, "GlobalAlloc"))?;
+            let mut alloc_guard = OwnedGlobalAlloc(Some(hmem));
+            {
+                let lock = OwnedGlobalLock::lock(hmem)?;
+                if !payload.is_empty() {
+                    unsafe {
+                        copy_nonoverlapping(payload.as_ptr(), lock.ptr.cast_mut().cast::<u8>(), payload.len());
+                    }
                 }
             }
+            unsafe { SetClipboardData(*format_id, Some(HANDLE(hmem.0))) }
+                .map_err(|e| map_win32_err(e, "SetClipboardData"))?;
+            let _ = alloc_guard.disarm(); // OS owns HGLOBAL after SetClipboardData succeeds
+            total_bytes += payload.len() as u64;
         }
-        unsafe { SetClipboardData(format_id, Some(HANDLE(hmem.0))) }
-            .map_err(|e| map_win32_err(e, "SetClipboardData"))?;
-        let _ = alloc_guard.disarm(); // OS owns HGLOBAL after SetClipboardData succeeds
 
         Ok(ClipboardControlResult {
-            operation: "set_payload".to_string(),
-            format_id: Some(format_id),
-            size_bytes: payload.len() as u64,
-            message: format!("Placed {} bytes on clipboard (format {format_id})", payload.len()),
+            operation: if formats.len() == 1 {
+                "set_payload".to_string()
+            } else {
+                "set_formats".to_string()
+            },
+            format_id: formats.first().map(|(id, _)| *id),
+            size_bytes: total_bytes,
+            message: format!(
+                "Placed {} bytes across {} format(s) on clipboard",
+                total_bytes,
+                formats.len()
+            ),
         })
     }
 

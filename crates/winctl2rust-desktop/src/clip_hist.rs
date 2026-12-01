@@ -11,7 +11,8 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use winctl2rust_core::{
-    WinctlError, WinctlResult, dry_run_preview, record_and_attach_rollback_snapshot, validate_r4_compliance,
+    WinctlError, WinctlResult, dry_run_preview_with_snapshot, record_and_attach_rollback_snapshot,
+    validate_r4_compliance,
 };
 
 use crate::backend::{ClipHistEntry, DesktopBackend, validate_safe_path};
@@ -162,6 +163,134 @@ impl ClipboardArchive {
             payload: payload.to_vec(),
             source_app: source_app.to_string(),
         })
+    }
+
+    pub fn insert_entry_with_timestamp(
+        &self,
+        captured_at_rfc3339: Option<&str>,
+        format_id: u32,
+        format_name: &str,
+        payload: &[u8],
+        source_app: &str,
+    ) -> WinctlResult<ClipHistEntry> {
+        let captured_at = captured_at_rfc3339
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(Utc::now);
+        let captured_str = captured_at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
+        let sha256 = sha256_hex(payload);
+        let (text_preview, _) = format_clipboard_preview(format_id, format_name, payload);
+        let size_bytes = payload.len() as u64;
+
+        self.conn
+            .execute(
+                "INSERT INTO clipboard_entries
+                 (captured_at, format_id, format_name, size_bytes, text_preview, sha256, payload, source_app)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    captured_str,
+                    i64::from(format_id),
+                    format_name,
+                    size_bytes as i64,
+                    text_preview,
+                    sha256,
+                    payload,
+                    source_app,
+                ],
+            )
+            .map_err(|e| WinctlError::Io(std::io::Error::other(format!("sqlite insert: {e}"))))?;
+
+        let entry_id = self.conn.last_insert_rowid() as u64;
+        Ok(ClipHistEntry {
+            entry_id,
+            captured_at,
+            format_id,
+            format_name: format_name.to_string(),
+            size_bytes,
+            sha256,
+            text_preview,
+            payload: payload.to_vec(),
+            source_app: source_app.to_string(),
+        })
+    }
+
+    pub fn insert_entries_atomic(&self, items: &[(u32, &str, &[u8], &str)]) -> WinctlResult<Vec<ClipHistEntry>> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| WinctlError::Io(std::io::Error::other(format!("sqlite begin tx: {e}"))))?;
+        let mut inserted = Vec::with_capacity(items.len());
+        for &(format_id, format_name, payload, source_app) in items {
+            if format_id == 0 {
+                return Err(WinctlError::InvalidInput(
+                    "clipboard capture item has invalid format_id 0".to_string(),
+                ));
+            }
+            if format_name.trim().is_empty() {
+                return Err(WinctlError::InvalidInput(
+                    "clipboard capture item has empty format_name".to_string(),
+                ));
+            }
+            let captured_at = Utc::now();
+            let captured_str = captured_at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
+            let sha256 = sha256_hex(payload);
+            let (text_preview, _) = format_clipboard_preview(format_id, format_name, payload);
+            let size_bytes = payload.len() as u64;
+
+            tx.execute(
+                "INSERT INTO clipboard_entries
+                 (captured_at, format_id, format_name, size_bytes, text_preview, sha256, payload, source_app)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    captured_str,
+                    i64::from(format_id),
+                    format_name,
+                    size_bytes as i64,
+                    text_preview,
+                    sha256,
+                    payload,
+                    source_app,
+                ],
+            )
+            .map_err(|e| WinctlError::Io(std::io::Error::other(format!("sqlite atomic insert: {e}"))))?;
+            let entry_id = tx.last_insert_rowid() as u64;
+            inserted.push(ClipHistEntry {
+                entry_id,
+                captured_at,
+                format_id,
+                format_name: format_name.to_string(),
+                size_bytes,
+                sha256,
+                text_preview,
+                payload: payload.to_vec(),
+                source_app: source_app.to_string(),
+            });
+        }
+        tx.commit()
+            .map_err(|e| WinctlError::Io(std::io::Error::other(format!("sqlite commit tx: {e}"))))?;
+        Ok(inserted)
+    }
+
+    pub fn delete_entries_atomic(&self, entry_ids: &[u64]) -> WinctlResult<usize> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| WinctlError::Io(std::io::Error::other(format!("sqlite begin tx: {e}"))))?;
+        let mut removed = 0usize;
+        for &entry_id in entry_ids.iter().rev() {
+            let entry_id_i64 = i64::try_from(entry_id).map_err(|_| {
+                WinctlError::InvalidInput(format!("clipboard history entry_id {entry_id} exceeds i64::MAX"))
+            })?;
+            removed += tx
+                .execute(
+                    "DELETE FROM clipboard_entries WHERE entry_id = ?1",
+                    params![entry_id_i64],
+                )
+                .map_err(|e| WinctlError::Io(std::io::Error::other(format!("sqlite delete: {e}"))))?;
+        }
+        tx.commit()
+            .map_err(|e| WinctlError::Io(std::io::Error::other(format!("sqlite commit tx: {e}"))))?;
+        Ok(removed)
     }
 
     pub fn list_entries(&self) -> WinctlResult<Vec<ClipHistEntry>> {
@@ -330,6 +459,10 @@ impl ClipboardArchive {
     }
 
     pub fn import_json(&self, archive: &ClipboardJsonArchive) -> WinctlResult<usize> {
+        self.import_json_returning_ids(archive).map(|ids| ids.len())
+    }
+
+    pub fn import_json_returning_ids(&self, archive: &ClipboardJsonArchive) -> WinctlResult<Vec<u64>> {
         if archive.schema_version != 1 {
             return Err(WinctlError::ParseError(format!(
                 "unsupported clipboard JSON schema_version {} (expected 1)",
@@ -413,7 +546,7 @@ impl ClipboardArchive {
             .conn
             .unchecked_transaction()
             .map_err(|e| WinctlError::Io(std::io::Error::other(format!("sqlite begin tx: {e}"))))?;
-        let mut imported = 0usize;
+        let mut inserted_ids = Vec::with_capacity(validated.len());
         for entry in validated {
             tx.execute(
                 "INSERT INTO clipboard_entries
@@ -431,11 +564,11 @@ impl ClipboardArchive {
                 ],
             )
             .map_err(|e| WinctlError::Io(std::io::Error::other(format!("sqlite import: {e}"))))?;
-            imported += 1;
+            inserted_ids.push(tx.last_insert_rowid() as u64);
         }
         tx.commit()
             .map_err(|e| WinctlError::Io(std::io::Error::other(format!("sqlite commit tx: {e}"))))?;
-        Ok(imported)
+        Ok(inserted_ids)
     }
 }
 
@@ -643,6 +776,299 @@ impl ActionCommand for ClipHistControlAction {
         })
     }
 
+    fn supports_rollback(&self) -> bool {
+        true
+    }
+
+    fn rollback(&self, snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, McpToolError> {
+        if snapshot.action != self.command_id() {
+            return Err(McpToolError::InvalidParams(format!(
+                "snapshot action '{}' does not match '{}'",
+                snapshot.action,
+                self.command_id()
+            )));
+        }
+        if !snapshot.restorable {
+            return Err(McpToolError::InvalidParams(format!(
+                "rollback snapshot '{}' for '{}' is not restorable",
+                snapshot.snapshot_id, snapshot.action
+            )));
+        }
+        let op = snapshot
+            .before_state
+            .get("operation")
+            .and_then(Value::as_str)
+            .ok_or_else(|| McpToolError::InvalidParams("snapshot missing 'before_state.operation'".to_string()))?;
+
+        match op {
+            "capture_current" | "import_json" => {
+                let raw_db_path = snapshot
+                    .before_state
+                    .get("db_path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        McpToolError::InvalidParams("snapshot missing 'before_state.db_path'".to_string())
+                    })?;
+                let db_path_str = validate_safe_path(raw_db_path, "db_path").map_err(McpToolError::from)?;
+                validate_r4_compliance(op, std::slice::from_ref(&db_path_str)).map_err(McpToolError::from)?;
+                let ids: Vec<u64> = snapshot
+                    .before_state
+                    .get("inserted_entry_ids")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        McpToolError::InvalidParams("snapshot missing 'before_state.inserted_entry_ids'".to_string())
+                    })?
+                    .iter()
+                    .map(|v| {
+                        v.as_u64().ok_or_else(|| {
+                            McpToolError::InvalidParams("inserted_entry_ids entries must be integers".to_string())
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let db_path = Path::new(&db_path_str);
+                if dry_run {
+                    return Ok(json!({
+                        "dry_run": true,
+                        "applied": false,
+                        "rolled_back": false,
+                        "action": self.command_id(),
+                        "snapshot_id": snapshot.snapshot_id,
+                        "target": snapshot.target,
+                        "plan": {
+                            "operation": "delete_inserted_entries",
+                            "source_operation": op,
+                            "db_path": db_path_str,
+                            "db_exists": db_path.exists(),
+                            "entry_ids": ids,
+                        }
+                    }));
+                }
+                let archive = ClipboardArchive::open(db_path).map_err(McpToolError::from)?;
+                let removed = archive.delete_entries_atomic(&ids).map_err(McpToolError::from)?;
+                Ok(json!({
+                    "dry_run": false,
+                    "applied": removed > 0,
+                    "rolled_back": true,
+                    "action": self.command_id(),
+                    "snapshot_id": snapshot.snapshot_id,
+                    "target": snapshot.target,
+                    "restored": {
+                        "operation": "delete_inserted_entries",
+                        "source_operation": op,
+                        "db_path": db_path_str,
+                        "removed_count": removed,
+                        "entry_ids": ids,
+                    }
+                }))
+            }
+            "delete" => {
+                let raw_db_path = snapshot
+                    .before_state
+                    .get("db_path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        McpToolError::InvalidParams("snapshot missing 'before_state.db_path'".to_string())
+                    })?;
+                let db_path_str = validate_safe_path(raw_db_path, "db_path").map_err(McpToolError::from)?;
+                validate_r4_compliance("delete", std::slice::from_ref(&db_path_str)).map_err(McpToolError::from)?;
+                let deleted_entry = snapshot
+                    .before_state
+                    .get("deleted_entry")
+                    .filter(|v| v.is_object())
+                    .ok_or_else(|| {
+                        McpToolError::InvalidParams("snapshot missing 'before_state.deleted_entry'".to_string())
+                    })?;
+                if deleted_entry
+                    .get("payload_truncated")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    return Err(McpToolError::InvalidParams(
+                        "deleted clipboard entry payload was truncated (> 64 KiB)".to_string(),
+                    ));
+                }
+                let format_id = deleted_entry
+                    .get("format_id")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| {
+                        McpToolError::InvalidParams("deleted_entry missing valid 'format_id'".to_string())
+                    })?;
+                let format_name = deleted_entry
+                    .get("format_name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| McpToolError::InvalidParams("deleted_entry missing 'format_name'".to_string()))?;
+                let payload_hex = deleted_entry
+                    .get("payload_hex")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| McpToolError::InvalidParams("deleted_entry missing 'payload_hex'".to_string()))?;
+                let payload = decode_hex(payload_hex).map_err(McpToolError::from)?;
+                let source_app = deleted_entry.get("source_app").and_then(Value::as_str).unwrap_or("");
+                let captured_at = deleted_entry.get("captured_at").and_then(Value::as_str);
+
+                if dry_run {
+                    return Ok(json!({
+                        "dry_run": true,
+                        "applied": false,
+                        "rolled_back": false,
+                        "action": self.command_id(),
+                        "snapshot_id": snapshot.snapshot_id,
+                        "target": snapshot.target,
+                        "plan": {
+                            "operation": "reinsert_deleted_entry",
+                            "db_path": db_path_str,
+                            "format_id": format_id,
+                            "format_name": format_name,
+                            "size_bytes": payload.len(),
+                        }
+                    }));
+                }
+
+                let archive = ClipboardArchive::open(Path::new(&db_path_str)).map_err(McpToolError::from)?;
+                let reinserted = archive
+                    .insert_entry_with_timestamp(captured_at, format_id, format_name, &payload, source_app)
+                    .map_err(McpToolError::from)?;
+                Ok(json!({
+                    "dry_run": false,
+                    "applied": true,
+                    "rolled_back": true,
+                    "action": self.command_id(),
+                    "snapshot_id": snapshot.snapshot_id,
+                    "target": snapshot.target,
+                    "restored": {
+                        "operation": "reinsert_deleted_entry",
+                        "db_path": db_path_str,
+                        "entry_id": reinserted.entry_id,
+                        "format_id": reinserted.format_id,
+                        "size_bytes": reinserted.size_bytes,
+                    }
+                }))
+            }
+            "restore" => {
+                let prior_formats = snapshot
+                    .before_state
+                    .get("prior_clipboard_formats")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        McpToolError::InvalidParams(
+                            "snapshot missing 'before_state.prior_clipboard_formats' array".to_string(),
+                        )
+                    })?;
+                let mut decoded = Vec::with_capacity(prior_formats.len());
+                for fmt in prior_formats {
+                    if fmt.get("payload_truncated").and_then(Value::as_bool).unwrap_or(false) {
+                        return Err(McpToolError::InvalidParams(
+                            "prior clipboard snapshot contains truncated (> 64 KiB) format payload".to_string(),
+                        ));
+                    }
+                    let format_id = fmt
+                        .get("format_id")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|&v| v > 0)
+                        .ok_or_else(|| {
+                            McpToolError::InvalidParams("prior_clipboard_formats missing valid 'format_id'".to_string())
+                        })?;
+                    let hex = fmt.get("payload_hex").and_then(Value::as_str).ok_or_else(|| {
+                        McpToolError::InvalidParams("prior_clipboard_formats missing 'payload_hex'".to_string())
+                    })?;
+                    let bytes = decode_hex(hex).map_err(McpToolError::from)?;
+                    decoded.push((format_id, bytes));
+                }
+                if dry_run {
+                    return Ok(json!({
+                        "dry_run": true,
+                        "applied": false,
+                        "rolled_back": false,
+                        "action": self.command_id(),
+                        "snapshot_id": snapshot.snapshot_id,
+                        "target": snapshot.target,
+                        "plan": {
+                            "operation": if decoded.is_empty() { "clear_clipboard" } else { "restore_prior_clipboard" },
+                            "format_count": decoded.len(),
+                        }
+                    }));
+                }
+                let res = if decoded.is_empty() {
+                    self.backend.clear_clipboard().map_err(McpToolError::from)?
+                } else {
+                    self.backend
+                        .set_clipboard_formats(&decoded)
+                        .map_err(McpToolError::from)?
+                };
+                Ok(json!({
+                    "dry_run": false,
+                    "applied": true,
+                    "rolled_back": true,
+                    "action": self.command_id(),
+                    "snapshot_id": snapshot.snapshot_id,
+                    "target": snapshot.target,
+                    "restored": res,
+                }))
+            }
+            "export_json" => {
+                let existed_before = snapshot
+                    .before_state
+                    .get("existed_before")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                if existed_before {
+                    return Err(McpToolError::InvalidParams(
+                        "cannot restore overwritten pre-existing export_json file".to_string(),
+                    ));
+                }
+                let raw_path = snapshot
+                    .before_state
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| McpToolError::InvalidParams("snapshot missing 'before_state.path'".to_string()))?;
+                let path = validate_safe_path(raw_path, "path").map_err(McpToolError::from)?;
+                validate_r4_compliance("export_json", std::slice::from_ref(&path)).map_err(McpToolError::from)?;
+                if dry_run {
+                    return Ok(json!({
+                        "dry_run": true,
+                        "applied": false,
+                        "rolled_back": false,
+                        "action": self.command_id(),
+                        "snapshot_id": snapshot.snapshot_id,
+                        "target": snapshot.target,
+                        "plan": {
+                            "operation": "remove_exported_json",
+                            "path": path,
+                            "currently_exists": Path::new(&path).exists(),
+                        }
+                    }));
+                }
+                let removed = match fs::remove_file(Path::new(&path)) {
+                    Ok(()) => true,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(e) => {
+                        return Err(McpToolError::ExecutionFailed(format!(
+                            "failed removing exported JSON '{path}': {e}"
+                        )));
+                    }
+                };
+                Ok(json!({
+                    "dry_run": false,
+                    "applied": removed,
+                    "rolled_back": true,
+                    "action": self.command_id(),
+                    "snapshot_id": snapshot.snapshot_id,
+                    "target": snapshot.target,
+                    "restored": {
+                        "operation": "remove_exported_json",
+                        "path": path,
+                        "already_absent": !removed,
+                    }
+                }))
+            }
+            other => Err(McpToolError::InvalidParams(format!(
+                "desktop_clip_hist_control operation '{other}' does not support automated rollback"
+            ))),
+        }
+    }
+
     fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
         let input: ClipHistControlInput = serde_json::from_value(args.clone())
             .map_err(|e| McpToolError::InvalidParams(format!("invalid desktop_clip_hist_control request: {e}")))?;
@@ -705,7 +1131,95 @@ impl ActionCommand for ClipHistControlAction {
 
         let db_path = self.resolved_db_path(validated_db_path.as_deref());
         if dry_run {
-            return Ok(dry_run_preview(
+            let (preview_target, preview_before, preview_hint, preview_restorable) = match &parsed_op {
+                ParsedClipHistOp::CaptureCurrent { .. } => (
+                    db_path.display().to_string(),
+                    json!({
+                        "operation": "capture_current",
+                        "db_path": db_path,
+                        "inserted_entry_ids": [],
+                    }),
+                    "Delete captured entry_ids via desktop_clip_hist_control(operation='delete') to roll back"
+                        .to_string(),
+                    true,
+                ),
+                ParsedClipHistOp::Restore { entry_id } => {
+                    let (prior_clipboard, any_truncated) = capture_prior_clipboard_formats(self.backend.as_ref());
+                    (
+                        format!("entry:{entry_id}"),
+                        json!({
+                            "operation": "restore",
+                            "entry_id": entry_id,
+                            "prior_clipboard_formats": prior_clipboard,
+                        }),
+                        "Restore previous clipboard contents from captured before_state.prior_clipboard_formats"
+                            .to_string(),
+                        !any_truncated,
+                    )
+                }
+                ParsedClipHistOp::Delete { entry_id } => {
+                    let prior_entry = if db_path.exists() {
+                        ClipboardArchive::open(&db_path)
+                            .ok()
+                            .and_then(|arc| arc.get_entry(*entry_id).ok().flatten())
+                    } else {
+                        None
+                    };
+                    let restorable = prior_entry.as_ref().is_some_and(|e| e.payload.len() <= 65_536);
+                    let prior_json = prior_entry.as_ref().map(deleted_entry_to_json);
+                    (
+                        format!("entry:{entry_id}"),
+                        json!({
+                            "operation": "delete",
+                            "db_path": db_path,
+                            "deleted_entry": prior_json,
+                        }),
+                        "Re-insert deleted clipboard entry from before_state.deleted_entry".to_string(),
+                        restorable,
+                    )
+                }
+                ParsedClipHistOp::Clear => (
+                    db_path.display().to_string(),
+                    json!({
+                        "operation": "clear",
+                        "db_path": db_path,
+                    }),
+                    "Restore cleared archive entries from a prior export_json backup".to_string(),
+                    false,
+                ),
+                ParsedClipHistOp::ExportJson { path } => {
+                    let existed_before = Path::new(path).exists();
+                    (
+                        path.clone(),
+                        json!({
+                            "operation": "export_json",
+                            "path": path,
+                            "existed_before": existed_before,
+                        }),
+                        format!("Remove exported JSON file '{path}' or restore previous file backup"),
+                        !existed_before,
+                    )
+                }
+                ParsedClipHistOp::ImportJson { path } => (
+                    db_path.display().to_string(),
+                    json!({
+                        "operation": "import_json",
+                        "db_path": db_path,
+                        "source_path": path,
+                        "inserted_entry_ids": [],
+                    }),
+                    "Delete newly imported entry IDs from the clipboard archive".to_string(),
+                    true,
+                ),
+            };
+            let preview_snapshot = RollbackSnapshot::new(
+                self.command_id(),
+                preview_target,
+                preview_before,
+                preview_hint,
+                preview_restorable,
+            );
+            return Ok(dry_run_preview_with_snapshot(
                 self.command_id(),
                 "Preview SQLite/JSON archive or clipboard restore operation",
                 json!({
@@ -714,6 +1228,7 @@ impl ActionCommand for ClipHistControlAction {
                     "entry_id": input.entry_id,
                     "path": validated_path,
                 }),
+                preview_snapshot,
             ));
         }
 
@@ -736,12 +1251,14 @@ impl ActionCommand for ClipHistControlAction {
                 } else {
                     self.backend.inspect_clipboard().map_err(McpToolError::from)?
                 };
-                let mut stored = Vec::with_capacity(captured.len());
-                let mut inserted_ids = Vec::with_capacity(captured.len());
-                for item in captured {
-                    let row = archive
-                        .insert_entry(item.format_id, &item.format_name, &item.raw_bytes, "")
-                        .map_err(McpToolError::from)?;
+                let batch: Vec<(u32, &str, &[u8], &str)> = captured
+                    .iter()
+                    .map(|item| (item.format_id, item.format_name.as_str(), item.raw_bytes.as_slice(), ""))
+                    .collect();
+                let inserted_rows = archive.insert_entries_atomic(&batch).map_err(McpToolError::from)?;
+                let mut stored = Vec::with_capacity(inserted_rows.len());
+                let mut inserted_ids = Vec::with_capacity(inserted_rows.len());
+                for row in inserted_rows {
                     inserted_ids.push(row.entry_id);
                     stored.push(json!({
                         "entry_id": row.entry_id,
@@ -785,21 +1302,7 @@ impl ActionCommand for ClipHistControlAction {
                             "clipboard history entry {entry_id} not found"
                         )))
                     })?;
-                let prior_clipboard: Vec<Value> = self
-                    .backend
-                    .inspect_clipboard()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|c| {
-                        json!({
-                            "format_id": c.format_id,
-                            "format_name": c.format_name,
-                            "size_bytes": c.size_bytes,
-                            "sha256": c.sha256,
-                            "text_preview": c.text_preview,
-                        })
-                    })
-                    .collect();
+                let (prior_clipboard, any_truncated) = capture_prior_clipboard_formats(self.backend.as_ref());
                 let res = self
                     .backend
                     .set_clipboard_payload(entry.format_id, &entry.payload)
@@ -813,7 +1316,7 @@ impl ActionCommand for ClipHistControlAction {
                         "prior_clipboard_formats": prior_clipboard,
                     }),
                     "Restore previous clipboard contents from captured before_state or archive entry",
-                    true,
+                    !any_truncated,
                 );
                 record_and_attach_rollback_snapshot(
                     &self.rollback_store,
@@ -835,23 +1338,8 @@ impl ActionCommand for ClipHistControlAction {
                         "clipboard history entry {entry_id} not found"
                     ))));
                 }
-                let prior_json = prior_entry.as_ref().map(|e| {
-                    let payload_hex = if e.payload.len() <= 65_536 {
-                        Some(encode_hex_lower(&e.payload))
-                    } else {
-                        None
-                    };
-                    json!({
-                        "entry_id": e.entry_id,
-                        "format_id": e.format_id,
-                        "format_name": e.format_name,
-                        "size_bytes": e.size_bytes,
-                        "sha256": e.sha256,
-                        "text_preview": e.text_preview,
-                        "payload_hex": payload_hex,
-                        "payload_truncated": payload_hex.is_none(),
-                    })
-                });
+                let restorable = prior_entry.as_ref().is_some_and(|e| e.payload.len() <= 65_536);
+                let prior_json = prior_entry.as_ref().map(deleted_entry_to_json);
                 let snapshot = RollbackSnapshot::new(
                     self.command_id(),
                     format!("entry:{entry_id}"),
@@ -861,7 +1349,7 @@ impl ActionCommand for ClipHistControlAction {
                         "deleted_entry": prior_json,
                     }),
                     "Re-import deleted clipboard entry from before_state.deleted_entry via desktop_clip_hist_control(operation='import_json')",
-                    true,
+                    restorable,
                 );
                 record_and_attach_rollback_snapshot(
                     &self.rollback_store,
@@ -954,7 +1442,8 @@ impl ActionCommand for ClipHistControlAction {
                     .map_err(|e| McpToolError::ExecutionFailed(format!("failed to read '{path_str}': {e}")))?;
                 let parsed: ClipboardJsonArchive = serde_json::from_str(&raw)
                     .map_err(|e| McpToolError::from(WinctlError::ParseError(format!("invalid clipboard JSON: {e}"))))?;
-                let imported = archive.import_json(&parsed).map_err(McpToolError::from)?;
+                let inserted_ids = archive.import_json_returning_ids(&parsed).map_err(McpToolError::from)?;
+                let imported = inserted_ids.len();
                 let snapshot = RollbackSnapshot::new(
                     self.command_id(),
                     db_path.display().to_string(),
@@ -964,6 +1453,7 @@ impl ActionCommand for ClipHistControlAction {
                         "source_path": path_str,
                         "entry_count_before": entry_count_before,
                         "imported_count": imported,
+                        "inserted_entry_ids": inserted_ids,
                     }),
                     "Delete newly imported entry IDs from the clipboard archive via desktop_clip_hist_control(operation='delete')",
                     true,
@@ -982,4 +1472,51 @@ impl ActionCommand for ClipHistControlAction {
             }
         }
     }
+}
+
+fn capture_prior_clipboard_formats(backend: &dyn DesktopBackend) -> (Vec<Value>, bool) {
+    let mut any_truncated = false;
+    let list = backend
+        .inspect_clipboard()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| {
+            let payload_hex = if c.raw_bytes.len() <= 65_536 {
+                Some(encode_hex_lower(&c.raw_bytes))
+            } else {
+                any_truncated = true;
+                None
+            };
+            json!({
+                "format_id": c.format_id,
+                "format_name": c.format_name,
+                "size_bytes": c.size_bytes,
+                "sha256": c.sha256,
+                "text_preview": c.text_preview,
+                "payload_hex": payload_hex,
+                "payload_truncated": payload_hex.is_none(),
+            })
+        })
+        .collect();
+    (list, any_truncated)
+}
+
+fn deleted_entry_to_json(e: &ClipHistEntry) -> Value {
+    let payload_hex = if e.payload.len() <= 65_536 {
+        Some(encode_hex_lower(&e.payload))
+    } else {
+        None
+    };
+    json!({
+        "entry_id": e.entry_id,
+        "captured_at": e.captured_at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+        "format_id": e.format_id,
+        "format_name": e.format_name,
+        "size_bytes": e.size_bytes,
+        "sha256": e.sha256,
+        "text_preview": e.text_preview,
+        "source_app": e.source_app,
+        "payload_hex": payload_hex,
+        "payload_truncated": payload_hex.is_none(),
+    })
 }

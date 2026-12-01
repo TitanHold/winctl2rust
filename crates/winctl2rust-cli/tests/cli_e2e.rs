@@ -584,3 +584,73 @@ fn cli_mcp_honors_global_allow_mutating_and_dry_run_only_flags() {
     assert_eq!(dry_resps[1]["error"]["code"], json!(-32003));
     assert_eq!(dry_resps[2]["error"]["code"], json!(-32003));
 }
+
+#[test]
+fn cli_mcp_rollback_dir_persists_snapshot_to_disk_via_stdio_binary() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let bin = env!("CARGO_BIN_EXE_winctl2rust");
+    let dir = tempdir().unwrap();
+    let rb_dir = dir.path().join("rollback_store");
+    let db_path = dir.path().join("clip.db");
+    let export_path = dir.path().join("clip_export.json");
+
+    let mut child = Command::new(bin)
+        .args(["--allow-mutating", "mcp", "--rollback-dir", rb_dir.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let reqs = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": { "name": "test", "version": "1.0" } }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_clip_hist_control",
+                "arguments": {
+                    "operation": "export_json",
+                    "db_path": db_path.display().to_string(),
+                    "path": export_path.display().to_string(),
+                    "dry_run": false,
+                    "confirm_destructive": true
+                }
+            }
+        })
+        .to_string(),
+    ]
+    .join("\n")
+        + "\n";
+
+    child.stdin.as_mut().unwrap().write_all(reqs.as_bytes()).unwrap();
+    drop(child.stdin.take());
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(
+        lines[0]["result"]["capabilities"]["experimental"]["guapRollback"],
+        json!(true)
+    );
+    assert_eq!(lines[1]["result"]["isError"], json!(false));
+    let call_body: Value = serde_json::from_str(lines[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let snap_id = call_body["rollback_snapshot"]["snapshot_id"].as_str().unwrap();
+
+    let reloaded = guap_mcp::RollbackStore::with_dir(&rb_dir).unwrap();
+    assert!(reloaded.get(snap_id).unwrap().is_some());
+}

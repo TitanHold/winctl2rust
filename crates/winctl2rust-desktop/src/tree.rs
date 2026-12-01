@@ -6,7 +6,7 @@ use guap_table::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use winctl2rust_core::{dry_run_preview, record_and_attach_rollback_snapshot, validate_r4_compliance};
+use winctl2rust_core::{dry_run_preview_with_snapshot, record_and_attach_rollback_snapshot, validate_r4_compliance};
 
 use crate::backend::{DesktopBackend, TreeControlOp, TreeWindowNode, format_hwnd, parse_hwnd};
 
@@ -159,6 +159,103 @@ impl ActionCommand for TreeControlAction {
         })
     }
 
+    fn supports_rollback(&self) -> bool {
+        true
+    }
+
+    fn rollback(&self, snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, McpToolError> {
+        if snapshot.action != self.command_id() {
+            return Err(McpToolError::InvalidParams(format!(
+                "snapshot action '{}' does not match '{}'",
+                snapshot.action,
+                self.command_id()
+            )));
+        }
+        if !snapshot.restorable {
+            return Err(McpToolError::InvalidParams(format!(
+                "rollback snapshot '{}' for '{}' is not restorable",
+                snapshot.snapshot_id, snapshot.action
+            )));
+        }
+        let op = snapshot
+            .before_state
+            .get("operation")
+            .and_then(Value::as_str)
+            .ok_or_else(|| McpToolError::InvalidParams("snapshot missing 'before_state.operation'".to_string()))?;
+        let node_val = snapshot
+            .before_state
+            .get("node")
+            .cloned()
+            .filter(|v| !v.is_null())
+            .ok_or_else(|| McpToolError::InvalidParams("snapshot missing 'before_state.node'".to_string()))?;
+        let prev: TreeWindowNode = serde_json::from_value(node_val)
+            .map_err(|e| McpToolError::InvalidParams(format!("invalid 'before_state.node': {e}")))?;
+
+        let inverse_op = match op {
+            "set_text" => TreeControlOp::SetText {
+                text: prev.text.clone(),
+            },
+            "resize" => TreeControlOp::Resize {
+                width: prev.right.saturating_sub(prev.left).max(1),
+                height: prev.bottom.saturating_sub(prev.top).max(1),
+            },
+            "move" => TreeControlOp::Move {
+                x: prev.left,
+                y: prev.top,
+            },
+            "show" | "hide" => {
+                if prev.visible {
+                    TreeControlOp::Show
+                } else {
+                    TreeControlOp::Hide
+                }
+            }
+            other => {
+                return Err(McpToolError::InvalidParams(format!(
+                    "desktop_tree_control operation '{other}' does not support automated rollback"
+                )));
+            }
+        };
+
+        let current = self
+            .backend
+            .list_window_tree()
+            .map_err(McpToolError::from)?
+            .into_iter()
+            .find(|n| n.hwnd == prev.hwnd);
+
+        if dry_run {
+            return Ok(json!({
+                "dry_run": true,
+                "applied": false,
+                "rolled_back": false,
+                "action": self.command_id(),
+                "snapshot_id": snapshot.snapshot_id,
+                "target": snapshot.target,
+                "plan": {
+                    "hwnd": format_hwnd(prev.hwnd),
+                    "inverse_op": inverse_op,
+                    "current_node": current,
+                    "previous_node": prev,
+                }
+            }));
+        }
+
+        let res = self
+            .backend
+            .control_tree_window(prev.hwnd, &inverse_op)
+            .map_err(McpToolError::from)?;
+        Ok(json!({
+            "dry_run": false,
+            "applied": true,
+            "rolled_back": true,
+            "action": self.command_id(),
+            "snapshot_id": snapshot.snapshot_id,
+            "target": snapshot.target,
+            "restored": res,
+        }))
+    }
+
     fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
         let input: TreeControlInput = serde_json::from_value(args.clone())
             .map_err(|e| McpToolError::InvalidParams(format!("invalid desktop_tree_control request: {e}")))?;
@@ -207,24 +304,13 @@ impl ActionCommand for TreeControlAction {
             }
         };
 
-        if dry_run {
-            return Ok(dry_run_preview(
-                self.command_id(),
-                "Preview control mutation without calling SetWindowTextW/MoveWindow/ShowWindow",
-                json!({
-                    "hwnd": format_hwnd(hwnd),
-                    "operation": op_norm,
-                    "parsed_op": parsed_op,
-                }),
-            ));
-        }
-
         let before_node = self
             .backend
             .list_window_tree()
             .ok()
             .and_then(|nodes| nodes.into_iter().find(|n| n.hwnd == hwnd));
         let hwnd_hex = format_hwnd(hwnd);
+        let restorable = before_node.is_some();
         let snapshot = RollbackSnapshot::new(
             self.command_id(),
             hwnd_hex.clone(),
@@ -235,8 +321,21 @@ impl ActionCommand for TreeControlAction {
             format!(
                 "Restore control {hwnd_hex} text/bounds/visibility from before_state.node via desktop_tree_control"
             ),
-            true,
+            restorable,
         );
+
+        if dry_run {
+            return Ok(dry_run_preview_with_snapshot(
+                self.command_id(),
+                "Preview control mutation without calling SetWindowTextW/MoveWindow/ShowWindow",
+                json!({
+                    "hwnd": hwnd_hex,
+                    "operation": op_norm,
+                    "parsed_op": parsed_op,
+                }),
+                snapshot,
+            ));
+        }
 
         let res = self
             .backend

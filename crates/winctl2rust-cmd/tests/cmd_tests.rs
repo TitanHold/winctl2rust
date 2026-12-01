@@ -90,6 +90,14 @@ impl CmdBackend for IntegrationBackend {
             state: "Ready".to_string(),
         })
     }
+
+    fn delete_scheduled_task(&self, folder: &str, task_name: &str) -> WinctlResult<()> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("atnow_delete:{folder}:{task_name}"));
+        Ok(())
+    }
 }
 
 #[test]

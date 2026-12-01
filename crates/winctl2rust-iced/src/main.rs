@@ -64,7 +64,11 @@ fn main() -> iced::Result {
             UiPolicyPosture::DryRunOnly,
             bundle.providers,
         );
-        return run_iced_cockpit(host, GuapShellMode::StandaloneSuite, "winctl2rust — 5-Zone Cockpit (Iced)");
+        return run_iced_cockpit(
+            host,
+            GuapShellMode::StandaloneSuite,
+            "winctl2rust — 5-Zone Cockpit (Iced)",
+        );
     }
 
     let config = IcedSuiteConfig {

@@ -280,6 +280,62 @@ pub fn topology_to_config_entries(monitors: &[MonitorTopologyInfo]) -> Vec<Monit
         .collect()
 }
 
+/// Executes a multi-monitor staged `CDS_UPDATEREGISTRY | CDS_NORESET` + commit sequence,
+/// automatically invoking `rollback_fn` to restore the prior monitor profile if staging item *k*
+/// or the final commit fails after at least one monitor was staged.
+pub fn apply_staged_display_sequence<T, Ctx, FStage, FCommit, FRollback>(
+    ctx: &mut Ctx,
+    items: &[T],
+    mut stage_fn: FStage,
+    mut commit_fn: FCommit,
+    mut rollback_fn: FRollback,
+) -> WinctlResult<bool>
+where
+    FStage: FnMut(&mut Ctx, usize, &T) -> WinctlResult<bool>,
+    FCommit: FnMut(&mut Ctx) -> WinctlResult<bool>,
+    FRollback: FnMut(&mut Ctx) -> WinctlResult<()>,
+{
+    let mut restart_required = false;
+    let mut staged_count = 0usize;
+
+    for (idx, item) in items.iter().enumerate() {
+        match stage_fn(ctx, idx, item) {
+            Ok(rr) => {
+                restart_required |= rr;
+                staged_count += 1;
+            }
+            Err(err) => {
+                if staged_count > 0
+                    && let Err(rb_err) = rollback_fn(ctx)
+                {
+                    return Err(WinctlError::HardwareUnavailable(format!(
+                        "{err}; mid-flight display staging rollback also failed: {rb_err}"
+                    )));
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    if staged_count > 0 {
+        match commit_fn(ctx) {
+            Ok(rr) => {
+                restart_required |= rr;
+            }
+            Err(err) => {
+                if let Err(rb_err) = rollback_fn(ctx) {
+                    return Err(WinctlError::HardwareUnavailable(format!(
+                        "{err}; display commit rollback also failed: {rb_err}"
+                    )));
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    Ok(restart_required)
+}
+
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Default)]
 pub struct MockDisplayBackend {
@@ -289,6 +345,8 @@ pub struct MockDisplayBackend {
     pub action_log: std::sync::Mutex<Vec<String>>,
     pub inject_hardware_unavailable: std::sync::atomic::AtomicBool,
     pub inject_permission_denied: std::sync::atomic::AtomicBool,
+    pub fail_stage_on_index: std::sync::Mutex<Option<usize>>,
+    pub fail_commit: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -339,20 +397,54 @@ impl DisplayBackend for MockDisplayBackend {
                         mons[idx].device_name
                     )));
                 }
+                let target_device = mons[idx].device_name.clone();
                 let shift_x = mons[idx].position_x;
                 let shift_y = mons[idx].position_y;
-                for m in mons.iter_mut() {
-                    m.primary = false;
-                    m.position_x -= shift_x;
-                    m.position_y -= shift_y;
-                }
-                mons[idx].primary = true;
-                mons[idx].position_x = 0;
-                mons[idx].position_y = 0;
+                let prior_mons = mons.clone();
+                let active_devices: Vec<String> = mons
+                    .iter()
+                    .filter(|m| m.active)
+                    .map(|m| m.device_name.clone())
+                    .collect();
+
+                let mons_vec: &mut Vec<MonitorTopologyInfo> = &mut mons;
+                apply_staged_display_sequence(
+                    mons_vec,
+                    &active_devices,
+                    |state, step_idx, dev_name| {
+                        if *self.fail_stage_on_index.lock().unwrap() == Some(step_idx) {
+                            return Err(WinctlError::HardwareUnavailable(format!(
+                                "mock injected SetPrimary stage failure at monitor {step_idx} ('{dev_name}')"
+                            )));
+                        }
+                        if let Some(m) = state.iter_mut().find(|m| m.device_name == *dev_name) {
+                            m.primary = m.device_name.eq_ignore_ascii_case(&target_device);
+                            m.position_x -= shift_x;
+                            m.position_y -= shift_y;
+                        }
+                        Ok(false)
+                    },
+                    |_state| {
+                        if self.fail_commit.load(std::sync::atomic::Ordering::Relaxed) {
+                            return Err(WinctlError::HardwareUnavailable(
+                                "mock injected SetPrimary commit failure".to_string(),
+                            ));
+                        }
+                        Ok(false)
+                    },
+                    |state| {
+                        *state = prior_mons.clone();
+                        self.action_log
+                            .lock()
+                            .unwrap()
+                            .push("set_primary:mid_flight_rollback".to_string());
+                        Ok(())
+                    },
+                )?;
                 (
                     "set_primary".to_string(),
-                    mons[idx].device_name.clone(),
-                    format!("Set {} as primary display", mons[idx].device_name),
+                    target_device.clone(),
+                    format!("Set {target_device} as primary display"),
                 )
             }
             MonitorApplyOp::Enable { target } => {
@@ -448,21 +540,50 @@ impl DisplayBackend for MockDisplayBackend {
                         "monitor profile must include at least one active monitor".to_string(),
                     ));
                 }
-                for entry in &profile.monitors {
-                    if let Ok(idx) = resolve_monitor_index(&mons, &entry.name)
-                        .or_else(|_| resolve_monitor_index(&mons, &entry.monitor_id))
-                    {
-                        mons[idx].active = entry.active;
-                        mons[idx].primary = entry.primary;
-                        mons[idx].width = entry.width;
-                        mons[idx].height = entry.height;
-                        mons[idx].bpp = entry.bpp;
-                        mons[idx].refresh_hz = entry.display_frequency;
-                        mons[idx].position_x = entry.position_x;
-                        mons[idx].position_y = entry.position_y;
-                        mons[idx].orientation = entry.orientation;
-                    }
-                }
+                let prior_mons = mons.clone();
+                let mons_vec: &mut Vec<MonitorTopologyInfo> = &mut mons;
+                apply_staged_display_sequence(
+                    mons_vec,
+                    &profile.monitors,
+                    |state, step_idx, entry| {
+                        if *self.fail_stage_on_index.lock().unwrap() == Some(step_idx) {
+                            return Err(WinctlError::HardwareUnavailable(format!(
+                                "mock injected LoadConfig stage failure at monitor {step_idx} ('{}')",
+                                entry.name
+                            )));
+                        }
+                        if let Ok(idx) = resolve_monitor_index(state, &entry.name)
+                            .or_else(|_| resolve_monitor_index(state, &entry.monitor_id))
+                        {
+                            state[idx].active = entry.active;
+                            state[idx].primary = entry.primary;
+                            state[idx].width = entry.width;
+                            state[idx].height = entry.height;
+                            state[idx].bpp = entry.bpp;
+                            state[idx].refresh_hz = entry.display_frequency;
+                            state[idx].position_x = entry.position_x;
+                            state[idx].position_y = entry.position_y;
+                            state[idx].orientation = entry.orientation;
+                        }
+                        Ok(false)
+                    },
+                    |_state| {
+                        if self.fail_commit.load(std::sync::atomic::Ordering::Relaxed) {
+                            return Err(WinctlError::HardwareUnavailable(
+                                "mock injected LoadConfig commit failure".to_string(),
+                            ));
+                        }
+                        Ok(false)
+                    },
+                    |state| {
+                        *state = prior_mons.clone();
+                        self.action_log
+                            .lock()
+                            .unwrap()
+                            .push("load_config:mid_flight_rollback".to_string());
+                        Ok(())
+                    },
+                )?;
                 (
                     "load_config".to_string(),
                     "profile".to_string(),

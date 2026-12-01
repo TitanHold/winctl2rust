@@ -196,6 +196,24 @@ pub struct AppPropertyStorePatch {
     pub channel_volumes: Option<Vec<f32>>,
     pub muted: Option<bool>,
     pub delete_subkey: bool,
+    #[serde(default)]
+    pub default_value: Option<String>,
+    #[serde(default)]
+    pub raw_1sps_container: Option<Vec<u8>>,
+    #[serde(default)]
+    pub raw_blob_3: Option<Vec<u8>>,
+    #[serde(default)]
+    pub raw_blob_4: Option<Vec<u8>>,
+    #[serde(default)]
+    pub raw_blob_5: Option<Vec<u8>>,
+    #[serde(default)]
+    pub clear_volume: bool,
+    #[serde(default)]
+    pub clear_channels: bool,
+    #[serde(default)]
+    pub clear_mute: bool,
+    #[serde(default)]
+    pub clear_1sps_container: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -498,6 +516,8 @@ pub struct MockAudioBackend {
     pub queued_wheel_events: std::sync::Mutex<Vec<PointerWheelEvent>>,
     pub inject_hardware_unavailable: std::sync::atomic::AtomicBool,
     pub inject_permission_denied: std::sync::atomic::AtomicBool,
+    pub fail_set_volume_on_call: std::sync::Mutex<Option<usize>>,
+    pub set_volume_call_count: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -701,6 +721,14 @@ impl AudioBackend for MockAudioBackend {
 
     fn set_volume_scalar(&self, target_id: &str, scalar: f32) -> WinctlResult<AudioStateSnapshot> {
         self.check_faults()?;
+        let call_idx = self
+            .set_volume_call_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if *self.fail_set_volume_on_call.lock().unwrap() == Some(call_idx) {
+            return Err(WinctlError::HardwareUnavailable(format!(
+                "mock injected set_volume_scalar failure at call {call_idx} for '{target_id}'"
+            )));
+        }
         let clamped = scalar.clamp(0.0, 1.0);
         let mut items = self.items.lock().unwrap();
         let target_key = resolve_audio_target(&items, target_id)?.item_id.clone();
@@ -897,18 +925,48 @@ impl AudioBackend for MockAudioBackend {
                 .push(format!("delete_app_audio_config:{subkey}"));
             return Ok(());
         }
-        let rec = configs
-            .iter_mut()
-            .find(|c| c.subkey.eq_ignore_ascii_case(subkey))
-            .ok_or_else(|| WinctlError::InvalidInput(format!("PropertyStore subkey '{subkey}' not found")))?;
-        if let Some(vol) = patch.volume_scalar {
+        let rec = if let Some(existing) = configs.iter_mut().find(|c| c.subkey.eq_ignore_ascii_case(subkey)) {
+            existing
+        } else {
+            configs.push(RawAppPropertyStoreRecord {
+                subkey: subkey.to_string(),
+                registry_key: format!("HKCU\\{}\\{subkey}", crate::app_config::POLICY_STORE_KEY_PREFIX),
+                default_value: String::new(),
+                blob_3_volume: None,
+                blob_4_channels: None,
+                blob_5_mute: None,
+                raw_1sps_container: None,
+            });
+            configs.last_mut().expect("just pushed")
+        };
+        if let Some(ref def_val) = patch.default_value {
+            rec.default_value = def_val.clone();
+        }
+        if patch.clear_volume {
+            rec.blob_3_volume = None;
+        } else if let Some(ref raw) = patch.raw_blob_3 {
+            rec.blob_3_volume = Some(raw.clone());
+        } else if let Some(vol) = patch.volume_scalar {
             rec.blob_3_volume = Some(encode_propvar_r4(vol)?);
         }
-        if let Some(ref chs) = patch.channel_volumes {
+        if patch.clear_channels {
+            rec.blob_4_channels = None;
+        } else if let Some(ref raw) = patch.raw_blob_4 {
+            rec.blob_4_channels = Some(raw.clone());
+        } else if let Some(ref chs) = patch.channel_volumes {
             rec.blob_4_channels = Some(encode_propvar_r4_array(chs)?);
         }
-        if let Some(muted) = patch.muted {
+        if patch.clear_mute {
+            rec.blob_5_mute = None;
+        } else if let Some(ref raw) = patch.raw_blob_5 {
+            rec.blob_5_mute = Some(raw.clone());
+        } else if let Some(muted) = patch.muted {
             rec.blob_5_mute = Some(encode_propvar_bool(muted));
+        }
+        if patch.clear_1sps_container {
+            rec.raw_1sps_container = None;
+        } else if let Some(ref sps) = patch.raw_1sps_container {
+            rec.raw_1sps_container = Some(sps.clone());
         }
         self.action_log
             .lock()

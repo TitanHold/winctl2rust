@@ -10,7 +10,8 @@ use guap_table::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use winctl2rust_core::{
-    WinctlError, WinctlResult, dry_run_preview, record_and_attach_rollback_snapshot, validate_r4_compliance,
+    WinctlError, WinctlResult, dry_run_preview_with_snapshot, record_and_attach_rollback_snapshot,
+    validate_r4_compliance, validate_safe_path,
 };
 
 use crate::backend::{
@@ -354,6 +355,148 @@ impl ActionCommand for MonitorsApplyAction {
         })
     }
 
+    fn supports_rollback(&self) -> bool {
+        true
+    }
+
+    fn rollback(&self, snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, McpToolError> {
+        if snapshot.action != self.command_id() {
+            return Err(McpToolError::InvalidParams(format!(
+                "snapshot action '{}' does not match '{}'",
+                snapshot.action,
+                self.command_id()
+            )));
+        }
+        if !snapshot.restorable {
+            return Err(McpToolError::InvalidParams(format!(
+                "rollback snapshot '{}' for '{}' is not restorable",
+                snapshot.snapshot_id, snapshot.action
+            )));
+        }
+        let op = snapshot
+            .before_state
+            .get("operation")
+            .and_then(Value::as_str)
+            .ok_or_else(|| McpToolError::InvalidParams("snapshot missing 'before_state.operation'".to_string()))?;
+
+        if op == "save_config" {
+            let prior_file = snapshot.before_state.get("prior_file");
+            let Some(pf_obj) = prior_file.and_then(Value::as_object) else {
+                return Ok(json!({
+                    "dry_run": dry_run,
+                    "applied": false,
+                    "rolled_back": true,
+                    "action": self.command_id(),
+                    "snapshot_id": snapshot.snapshot_id,
+                    "target": snapshot.target,
+                    "restored": { "operation": "save_config", "note": "stdout serialization modified no file" },
+                }));
+            };
+            let raw_path = pf_obj
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| McpToolError::InvalidParams("prior_file missing 'path'".to_string()))?;
+            let path = validate_safe_path(raw_path, "path").map_err(McpToolError::from)?;
+            validate_r4_compliance(op, std::slice::from_ref(&path)).map_err(McpToolError::from)?;
+            let existed_before = pf_obj.get("existed_before").and_then(Value::as_bool).unwrap_or(false);
+            let prior_truncated = pf_obj.get("prior_truncated").and_then(Value::as_bool).unwrap_or(false);
+            if prior_truncated {
+                return Err(McpToolError::InvalidParams(
+                    "prior monitor config file exceeded 64 KiB and cannot be automatically restored".to_string(),
+                ));
+            }
+            if dry_run {
+                return Ok(json!({
+                    "dry_run": true,
+                    "applied": false,
+                    "rolled_back": false,
+                    "action": self.command_id(),
+                    "snapshot_id": snapshot.snapshot_id,
+                    "target": snapshot.target,
+                    "plan": {
+                        "operation": if existed_before { "restore_saved_config" } else { "remove_saved_config" },
+                        "path": path,
+                        "currently_exists": Path::new(&path).exists(),
+                    }
+                }));
+            }
+            if existed_before {
+                let content = pf_obj
+                    .get("prior_content")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| McpToolError::InvalidParams("prior_file missing 'prior_content'".to_string()))?;
+                fs::write(Path::new(&path), content)
+                    .map_err(|e| McpToolError::ExecutionFailed(format!("failed restoring '{path}': {e}")))?;
+                return Ok(json!({
+                    "dry_run": false,
+                    "applied": true,
+                    "rolled_back": true,
+                    "action": self.command_id(),
+                    "snapshot_id": snapshot.snapshot_id,
+                    "target": snapshot.target,
+                    "restored": { "operation": "restore_saved_config", "path": path },
+                }));
+            }
+            let removed = match fs::remove_file(Path::new(&path)) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => {
+                    return Err(McpToolError::ExecutionFailed(format!("failed removing '{path}': {e}")));
+                }
+            };
+            return Ok(json!({
+                "dry_run": false,
+                "applied": removed,
+                "rolled_back": true,
+                "action": self.command_id(),
+                "snapshot_id": snapshot.snapshot_id,
+                "target": snapshot.target,
+                "restored": { "operation": "remove_saved_config", "path": path, "already_absent": !removed },
+            }));
+        }
+
+        let profile_val = snapshot
+            .before_state
+            .get("profile")
+            .cloned()
+            .filter(|v| !v.is_null())
+            .ok_or_else(|| McpToolError::InvalidParams("snapshot missing 'before_state.profile'".to_string()))?;
+        let profile: MonitorConfigProfile = serde_json::from_value(profile_val)
+            .map_err(|e| McpToolError::InvalidParams(format!("invalid 'before_state.profile': {e}")))?;
+        let current_mons = self.backend.list_monitors().map_err(McpToolError::from)?;
+
+        if dry_run {
+            return Ok(json!({
+                "dry_run": true,
+                "applied": false,
+                "rolled_back": false,
+                "action": self.command_id(),
+                "snapshot_id": snapshot.snapshot_id,
+                "target": snapshot.target,
+                "plan": {
+                    "operation": "load_config",
+                    "source_operation": op,
+                    "restore_monitor_count": profile.monitors.len(),
+                    "current_monitors": topology_to_config_entries(&current_mons),
+                }
+            }));
+        }
+
+        let res = self
+            .backend
+            .apply_monitor_action(&MonitorApplyOp::LoadConfig { profile })
+            .map_err(McpToolError::from)?;
+        Ok(json!({
+            "dry_run": false,
+            "applied": true,
+            "rolled_back": true,
+            "action": self.command_id(),
+            "snapshot_id": snapshot.snapshot_id,
+            "target": snapshot.target,
+            "restored": res,
+        }))
+    }
+
     fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
         let input: MonitorsApplyInput = serde_json::from_value(args.clone())
             .map_err(|e| McpToolError::InvalidParams(format!("invalid display_monitors_apply request: {e}")))?;
@@ -454,18 +597,39 @@ impl ActionCommand for MonitorsApplyAction {
             }
         };
 
-        if dry_run {
-            return Ok(dry_run_preview(
-                self.command_id(),
-                "Preview multi-monitor display configuration without calling ChangeDisplaySettingsExW/SetDisplayConfig",
-                json!({
-                    "operation": op_norm,
-                    "parsed_op": parsed_op,
-                }),
-            ));
-        }
-
         if let MonitorApplyOp::SaveConfig { ref path, ref format } = parsed_op {
+            let (prior_file, save_restorable) = capture_save_config_prior_file(path.as_deref());
+            let target_label = path.clone().unwrap_or_else(|| "save_config:stdout".to_string());
+            let restore_hint = match path {
+                Some(p) if save_restorable => {
+                    format!("Restore or delete monitor profile file '{p}' using captured before_state")
+                }
+                Some(p) => {
+                    format!("Existing monitor profile file '{p}' exceeded 64 KiB or was unreadable; restore manually")
+                }
+                None => "In-memory serialization only; no OS or file state modified".to_string(),
+            };
+            let snapshot = RollbackSnapshot::new(
+                self.command_id(),
+                target_label,
+                json!({
+                    "operation": "save_config",
+                    "prior_file": prior_file,
+                }),
+                restore_hint,
+                save_restorable,
+            );
+            if dry_run {
+                return Ok(dry_run_preview_with_snapshot(
+                    self.command_id(),
+                    "Preview multi-monitor display configuration without calling ChangeDisplaySettingsExW/SetDisplayConfig",
+                    json!({
+                        "operation": op_norm,
+                        "parsed_op": parsed_op,
+                    }),
+                    snapshot,
+                ));
+            }
             let monitors = self.backend.list_monitors().map_err(McpToolError::from)?;
             let profile = MonitorConfigProfile {
                 monitors: topology_to_config_entries(&monitors),
@@ -482,34 +646,10 @@ impl ActionCommand for MonitorsApplyAction {
                     )));
                 }
             };
-            let prior_file = path.as_deref().map(|p| {
-                let exists = Path::new(p).exists();
-                let prior_content = if exists {
-                    fs::read_to_string(Path::new(p)).ok().filter(|s| s.len() <= 65_536)
-                } else {
-                    None
-                };
-                json!({ "path": p, "existed_before": exists, "prior_content": prior_content })
-            });
             if let Some(p) = path {
                 fs::write(Path::new(p), &serialized)
                     .map_err(|e| McpToolError::ExecutionFailed(format!("failed to write '{p}': {e}")))?;
             }
-            let target_label = path.clone().unwrap_or_else(|| "save_config:stdout".to_string());
-            let restore_hint = match path {
-                Some(p) => format!("Restore or delete monitor profile file '{p}' using captured before_state"),
-                None => "In-memory serialization only; no OS or file state modified".to_string(),
-            };
-            let snapshot = RollbackSnapshot::new(
-                self.command_id(),
-                target_label,
-                json!({
-                    "operation": "save_config",
-                    "prior_file": prior_file,
-                }),
-                restore_hint,
-                true,
-            );
             return record_and_attach_rollback_snapshot(
                 &self.rollback_store,
                 json!({
@@ -540,6 +680,18 @@ impl ActionCommand for MonitorsApplyAction {
             before_profile.is_some(),
         );
 
+        if dry_run {
+            return Ok(dry_run_preview_with_snapshot(
+                self.command_id(),
+                "Preview multi-monitor display configuration without calling ChangeDisplaySettingsExW/SetDisplayConfig",
+                json!({
+                    "operation": op_norm,
+                    "parsed_op": parsed_op,
+                }),
+                snapshot,
+            ));
+        }
+
         let res = self
             .backend
             .apply_monitor_action(&parsed_op)
@@ -554,4 +706,39 @@ impl ActionCommand for MonitorsApplyAction {
             snapshot,
         )
     }
+}
+
+fn capture_save_config_prior_file(path: Option<&str>) -> (Option<Value>, bool) {
+    let Some(p) = path else {
+        return (None, true);
+    };
+    let existed = Path::new(p).exists();
+    if !existed {
+        return (
+            Some(json!({
+                "path": p,
+                "existed_before": false,
+                "prior_content": Value::Null,
+                "prior_truncated": false,
+            })),
+            true,
+        );
+    }
+    let (prior_content, prior_truncated) = match fs::read(Path::new(p)) {
+        Ok(bytes) if bytes.len() <= 65_536 => match String::from_utf8(bytes) {
+            Ok(s) => (Some(s), false),
+            Err(_) => (None, true),
+        },
+        _ => (None, true),
+    };
+    let restorable = prior_content.is_some();
+    (
+        Some(json!({
+            "path": p,
+            "existed_before": true,
+            "prior_content": prior_content,
+            "prior_truncated": prior_truncated,
+        })),
+        restorable,
+    )
 }

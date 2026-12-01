@@ -6,7 +6,7 @@ use guap_table::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use winctl2rust_core::{dry_run_preview, record_and_attach_rollback_snapshot, validate_r4_compliance};
+use winctl2rust_core::{dry_run_preview_with_snapshot, record_and_attach_rollback_snapshot, validate_r4_compliance};
 
 use crate::backend::{DesktopBackend, TopWindowInfo, WindowListerOp, format_hwnd, parse_hwnd};
 
@@ -153,6 +153,82 @@ impl ActionCommand for WindowsControlAction {
         })
     }
 
+    fn supports_rollback(&self) -> bool {
+        true
+    }
+
+    fn rollback(&self, snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, McpToolError> {
+        if snapshot.action != self.command_id() {
+            return Err(McpToolError::InvalidParams(format!(
+                "snapshot action '{}' does not match '{}'",
+                snapshot.action,
+                self.command_id()
+            )));
+        }
+        if !snapshot.restorable {
+            return Err(McpToolError::InvalidParams(format!(
+                "rollback snapshot '{}' for '{}' is not restorable",
+                snapshot.snapshot_id, snapshot.action
+            )));
+        }
+        let win_val = snapshot
+            .before_state
+            .get("window")
+            .cloned()
+            .filter(|v| !v.is_null())
+            .ok_or_else(|| McpToolError::InvalidParams("snapshot missing 'before_state.window'".to_string()))?;
+        let prev: TopWindowInfo = serde_json::from_value(win_val)
+            .map_err(|e| McpToolError::InvalidParams(format!("invalid 'before_state.window': {e}")))?;
+
+        let inverse_op = if prev.minimized {
+            WindowListerOp::Minimize
+        } else if prev.maximized {
+            WindowListerOp::Maximize
+        } else if prev.state == "Focused" {
+            WindowListerOp::Focus
+        } else {
+            WindowListerOp::Restore
+        };
+
+        let current = self
+            .backend
+            .list_top_windows()
+            .map_err(McpToolError::from)?
+            .into_iter()
+            .find(|w| w.hwnd == prev.hwnd);
+
+        if dry_run {
+            return Ok(json!({
+                "dry_run": true,
+                "applied": false,
+                "rolled_back": false,
+                "action": self.command_id(),
+                "snapshot_id": snapshot.snapshot_id,
+                "target": snapshot.target,
+                "plan": {
+                    "hwnd": format_hwnd(prev.hwnd),
+                    "inverse_op": inverse_op,
+                    "current_window": current,
+                    "previous_window": prev,
+                }
+            }));
+        }
+
+        let res = self
+            .backend
+            .control_top_window(prev.hwnd, &inverse_op)
+            .map_err(McpToolError::from)?;
+        Ok(json!({
+            "dry_run": false,
+            "applied": true,
+            "rolled_back": true,
+            "action": self.command_id(),
+            "snapshot_id": snapshot.snapshot_id,
+            "target": snapshot.target,
+            "restored": res,
+        }))
+    }
+
     fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
         let input: WindowsControlInput = serde_json::from_value(args.clone())
             .map_err(|e| McpToolError::InvalidParams(format!("invalid desktop_windows_control request: {e}")))?;
@@ -175,33 +251,21 @@ impl ActionCommand for WindowsControlAction {
             }
         };
 
-        if dry_run {
-            return Ok(dry_run_preview(
-                self.command_id(),
-                "Preview window placement/state change without modifying live HWND",
-                json!({
-                    "hwnd": format_hwnd(hwnd),
-                    "operation": op_norm,
-                    "parsed_op": parsed_op,
-                }),
-            ));
-        }
-
         let before_window = self
             .backend
             .list_top_windows()
             .ok()
             .and_then(|list| list.into_iter().find(|w| w.hwnd == hwnd));
-        let restorable = !matches!(parsed_op, WindowListerOp::Close);
+        let restorable = !matches!(parsed_op, WindowListerOp::Close) && before_window.is_some();
         let hwnd_hex = format_hwnd(hwnd);
-        let restore_hint = if restorable {
-            format!("Restore window {hwnd_hex} placement from before_state.window via desktop_windows_control")
-        } else {
+        let restore_hint = if matches!(parsed_op, WindowListerOp::Close) {
             format!("Closing top-level window {hwnd_hex} is irreversible; relaunch owning process if needed")
+        } else {
+            format!("Restore window {hwnd_hex} placement from before_state.window via desktop_windows_control")
         };
         let snapshot = RollbackSnapshot::new(
             self.command_id(),
-            hwnd_hex,
+            hwnd_hex.clone(),
             json!({
                 "operation": op_norm,
                 "window": before_window,
@@ -209,6 +273,19 @@ impl ActionCommand for WindowsControlAction {
             restore_hint,
             restorable,
         );
+
+        if dry_run {
+            return Ok(dry_run_preview_with_snapshot(
+                self.command_id(),
+                "Preview window placement/state change without modifying live HWND",
+                json!({
+                    "hwnd": hwnd_hex,
+                    "operation": op_norm,
+                    "parsed_op": parsed_op,
+                }),
+                snapshot,
+            ));
+        }
 
         let res = self
             .backend

@@ -9,10 +9,13 @@ use guap_table::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use winctl2rust_core::{
-    WinctlError, WinctlResult, dry_run_preview, record_and_attach_rollback_snapshot, validate_r4_compliance,
+    WinctlError, WinctlResult, dry_run_preview_with_snapshot, record_and_attach_rollback_snapshot,
+    validate_r4_compliance,
 };
 
-use crate::backend::{AudioBackend, DefaultRole, MuteAction, resolve_audio_target};
+use crate::backend::{
+    AudioBackend, AudioDeviceState, AudioDirection, AudioEndpointItem, DefaultRole, MuteAction, resolve_audio_target,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -507,16 +510,8 @@ pub fn execute_ctl(
 ) -> WinctlResult<AudioCtlExecutionResult> {
     let items = backend.list_audio_items()?;
     let item = resolve_audio_target(&items, parsed.verb.target())?.clone();
-    let prev_json = json!({
-        "item_id": item.item_id,
-        "name": item.name,
-        "volume_percent": item.volume_percent,
-        "volume_db": item.volume_db,
-        "channel_volumes": item.channel_volumes,
-        "muted": item.muted,
-        "state": item.state,
-        "default_roles": item.default_roles,
-    });
+    let prev_defaults = collect_default_endpoints(&items);
+    let prev_json = item_to_ctl_previous_state(&item, &prev_defaults);
 
     if let Some(ms) = parsed.wait_ms
         && ms > 0
@@ -722,9 +717,205 @@ impl ActionCommand for AudioCtlAction {
                 },
                 "verb": { "type": "string" },
                 "target": { "type": "string" },
-                "args": { "type": "array", "items": { "type": "string" } }
+                "args": { "type": "array", "items": { "type": ["string", "number", "boolean"] } }
             }
         })
+    }
+
+    fn supports_rollback(&self) -> bool {
+        true
+    }
+
+    fn rollback(&self, snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, McpToolError> {
+        if snapshot.action != self.command_id() {
+            return Err(McpToolError::InvalidParams(format!(
+                "snapshot action '{}' does not match '{}'",
+                snapshot.action,
+                self.command_id()
+            )));
+        }
+        if !snapshot.restorable {
+            return Err(McpToolError::InvalidParams(format!(
+                "rollback snapshot '{}' for '{}' is not restorable",
+                snapshot.snapshot_id, snapshot.action
+            )));
+        }
+        let verb = snapshot
+            .before_state
+            .get("verb")
+            .and_then(Value::as_str)
+            .ok_or_else(|| McpToolError::InvalidParams("snapshot missing 'before_state.verb'".to_string()))?;
+        let prev = snapshot
+            .before_state
+            .get("previous_state")
+            .filter(|v| v.is_object())
+            .ok_or_else(|| {
+                McpToolError::InvalidParams("snapshot missing 'before_state.previous_state' object".to_string())
+            })?;
+        let item_id = prev
+            .get("item_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| McpToolError::InvalidParams("previous_state missing 'item_id'".to_string()))?;
+
+        let current_items = self.backend.list_audio_items().map_err(McpToolError::from)?;
+        let current_item = current_items.iter().find(|i| i.item_id == item_id).cloned();
+
+        if dry_run {
+            return Ok(json!({
+                "dry_run": true,
+                "applied": false,
+                "rolled_back": false,
+                "action": self.command_id(),
+                "snapshot_id": snapshot.snapshot_id,
+                "target": snapshot.target,
+                "plan": {
+                    "verb": verb,
+                    "item_id": item_id,
+                    "current_item": current_item,
+                    "previous_state": prev,
+                }
+            }));
+        }
+
+        let verb_lower = verb.trim().to_ascii_lowercase();
+        let restored = match verb_lower.as_str() {
+            "/setvolume" | "/changevolume" => {
+                let pct =
+                    prev.get("volume_percent").and_then(Value::as_f64).ok_or_else(|| {
+                        McpToolError::InvalidParams("previous_state missing 'volume_percent'".to_string())
+                    })? as f32;
+                let snap = self
+                    .backend
+                    .set_volume_scalar(item_id, pct / 100.0)
+                    .map_err(McpToolError::from)?;
+                json!({ "verb": verb, "item_id": item_id, "snapshot": snap })
+            }
+            "/setvolumechannels" => {
+                let chs: Vec<f32> = prev
+                    .get("channel_volumes")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_f64().map(|n| (n as f32) / 100.0))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let snap = if chs.is_empty() {
+                    let pct = prev.get("volume_percent").and_then(Value::as_f64).unwrap_or(50.0) as f32;
+                    self.backend
+                        .set_volume_scalar(item_id, pct / 100.0)
+                        .map_err(McpToolError::from)?
+                } else {
+                    self.backend
+                        .set_channel_volumes(item_id, &chs)
+                        .map_err(McpToolError::from)?
+                };
+                json!({ "verb": verb, "item_id": item_id, "snapshot": snap })
+            }
+            "/setvolumedecibel" | "/changevolumedecibel" => {
+                let db = prev
+                    .get("volume_db")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| McpToolError::InvalidParams("previous_state missing 'volume_db'".to_string()))?
+                    as f32;
+                let snap = self.backend.set_volume_db(item_id, db).map_err(McpToolError::from)?;
+                json!({ "verb": verb, "item_id": item_id, "snapshot": snap })
+            }
+            "/mute" | "/unmute" | "/switch" => {
+                let prev_muted = prev
+                    .get("muted")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| McpToolError::InvalidParams("previous_state missing 'muted'".to_string()))?;
+                let mode = if prev_muted {
+                    MuteAction::Mute
+                } else {
+                    MuteAction::Unmute
+                };
+                let snap = self.backend.set_mute(item_id, mode).map_err(McpToolError::from)?;
+                json!({ "verb": verb, "item_id": item_id, "snapshot": snap })
+            }
+            "/enable" | "/disable" => {
+                let prev_state: AudioDeviceState = prev
+                    .get("state")
+                    .cloned()
+                    .ok_or_else(|| McpToolError::InvalidParams("previous_state missing 'state'".to_string()))
+                    .and_then(|v| {
+                        serde_json::from_value(v)
+                            .map_err(|e| McpToolError::InvalidParams(format!("invalid 'state': {e}")))
+                    })?;
+                let enabled = prev_state != AudioDeviceState::Disabled;
+                self.backend
+                    .set_endpoint_enabled(item_id, enabled)
+                    .map_err(McpToolError::from)?;
+                json!({ "verb": verb, "item_id": item_id, "enabled": enabled })
+            }
+            "/setdefault" => {
+                let target_dir: AudioDirection = prev
+                    .get("direction")
+                    .cloned()
+                    .ok_or_else(|| McpToolError::InvalidParams("previous_state missing 'direction'".to_string()))
+                    .and_then(|v| {
+                        serde_json::from_value(v)
+                            .map_err(|e| McpToolError::InvalidParams(format!("invalid 'direction': {e}")))
+                    })?;
+                let prev_defaults = prev
+                    .get("previous_default_endpoints")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        McpToolError::InvalidParams("previous_state missing 'previous_default_endpoints'".to_string())
+                    })?;
+                let mut restored_routes = Vec::new();
+                for entry in prev_defaults {
+                    let dir: AudioDirection = entry
+                        .get("direction")
+                        .cloned()
+                        .ok_or_else(|| McpToolError::InvalidParams("default endpoint missing 'direction'".to_string()))
+                        .and_then(|v| {
+                            serde_json::from_value(v)
+                                .map_err(|e| McpToolError::InvalidParams(format!("invalid 'direction': {e}")))
+                        })?;
+                    if dir != target_dir {
+                        continue;
+                    }
+                    let def_id = entry
+                        .get("item_id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| McpToolError::InvalidParams("default endpoint missing 'item_id'".to_string()))?;
+                    let roles: Vec<DefaultRole> = entry
+                        .get("default_roles")
+                        .cloned()
+                        .ok_or_else(|| {
+                            McpToolError::InvalidParams("default endpoint missing 'default_roles'".to_string())
+                        })
+                        .and_then(|v| {
+                            serde_json::from_value(v)
+                                .map_err(|e| McpToolError::InvalidParams(format!("invalid 'default_roles': {e}")))
+                        })?;
+                    if !roles.is_empty() {
+                        self.backend
+                            .set_default_endpoint(def_id, &roles)
+                            .map_err(McpToolError::from)?;
+                        restored_routes.push(json!({ "item_id": def_id, "roles": roles }));
+                    }
+                }
+                json!({ "verb": verb, "restored_defaults": restored_routes })
+            }
+            other => {
+                return Err(McpToolError::InvalidParams(format!(
+                    "audio_ctl verb '{other}' does not support automated rollback"
+                )));
+            }
+        };
+
+        Ok(json!({
+            "dry_run": false,
+            "applied": true,
+            "rolled_back": true,
+            "action": self.command_id(),
+            "snapshot_id": snapshot.snapshot_id,
+            "target": snapshot.target,
+            "restored": restored,
+        }))
     }
 
     fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
@@ -762,15 +953,45 @@ impl ActionCommand for AudioCtlAction {
         };
 
         if dry_run {
-            return Ok(dry_run_preview(
+            let items = self.backend.list_audio_items().ok();
+            let prev_defaults = items.as_deref().map(collect_default_endpoints).unwrap_or_default();
+            let resolved = items
+                .as_deref()
+                .and_then(|list| resolve_audio_target(list, parsed.verb.target()).ok());
+            let target_id = resolved
+                .map(|i| i.item_id.clone())
+                .unwrap_or_else(|| parsed.verb.target().to_string());
+            let prev_state = resolved.map(|i| item_to_ctl_previous_state(i, &prev_defaults));
+            let is_ro = parsed.verb.is_read_only();
+            let is_app_default = matches!(parsed.verb, AudioCtlVerb::SetAppDefault { .. });
+            let restorable = !is_ro && !is_app_default && prev_state.is_some();
+            let hint = if is_ro {
+                "Read-only CoreAudio query verb; no state modified".to_string()
+            } else if is_app_default {
+                "Per-application default audio routing cannot be automatically queried or reverted".to_string()
+            } else {
+                format!("Restore audio target '{target_id}' to captured before_state.previous_state via audio_ctl")
+            };
+            let preview_snapshot = RollbackSnapshot::new(
+                self.command_id(),
+                target_id,
+                json!({
+                    "verb": parsed.verb.name(),
+                    "previous_state": prev_state,
+                }),
+                hint,
+                restorable,
+            );
+            return Ok(dry_run_preview_with_snapshot(
                 self.command_id(),
                 "Preview CoreAudio CLI verb execution without modifying audio state",
                 json!({
                     "verb": parsed.verb.name(),
                     "target": parsed.verb.target(),
-                    "read_only": parsed.verb.is_read_only(),
+                    "read_only": is_ro,
                     "parsed": parsed,
                 }),
+                preview_snapshot,
             ));
         }
 
@@ -781,6 +1002,15 @@ impl ActionCommand for AudioCtlAction {
             "result": res,
         });
         if res.applied {
+            let restorable = !matches!(parsed.verb, AudioCtlVerb::SetAppDefault { .. });
+            let hint = if restorable {
+                format!(
+                    "Restore audio target '{}' to captured before_state.previous_state via audio_ctl or audio_view_control",
+                    res.target
+                )
+            } else {
+                "Per-application default audio routing cannot be automatically reverted".to_string()
+            };
             let snapshot = RollbackSnapshot::new(
                 self.command_id(),
                 res.target.clone(),
@@ -788,15 +1018,42 @@ impl ActionCommand for AudioCtlAction {
                     "verb": res.command,
                     "previous_state": res.previous_state,
                 }),
-                format!(
-                    "Restore audio target '{}' to captured before_state.previous_state via audio_ctl or audio_view_control",
-                    res.target
-                ),
-                true,
+                hint,
+                restorable,
             );
             record_and_attach_rollback_snapshot(&self.rollback_store, response, snapshot)
         } else {
             Ok(response)
         }
     }
+}
+
+fn collect_default_endpoints(items: &[AudioEndpointItem]) -> Vec<Value> {
+    items
+        .iter()
+        .filter(|i| !i.default_roles.is_empty())
+        .map(|i| {
+            json!({
+                "item_id": i.item_id,
+                "name": i.name,
+                "direction": i.direction,
+                "default_roles": i.default_roles,
+            })
+        })
+        .collect()
+}
+
+fn item_to_ctl_previous_state(item: &AudioEndpointItem, prev_defaults: &[Value]) -> Value {
+    json!({
+        "item_id": item.item_id,
+        "name": item.name,
+        "direction": item.direction,
+        "volume_percent": item.volume_percent,
+        "volume_db": item.volume_db,
+        "channel_volumes": item.channel_volumes,
+        "muted": item.muted,
+        "state": item.state,
+        "default_roles": item.default_roles,
+        "previous_default_endpoints": prev_defaults,
+    })
 }

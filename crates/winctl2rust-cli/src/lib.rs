@@ -4,11 +4,12 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use guap_export::{ExportFormat, build_custody_manifest, sha256_hex, sha512_hex};
-use guap_mcp::{ActionRiskLevel, PolicyMode};
+use guap_mcp::{ActionRiskLevel, PolicyMode, RollbackStore};
 use guap_table::{GuapQuery, TableData, TableProvider, apply_query};
 use serde_json::{Value, json};
 use winctl2rust_audio::backend::{PointerWheelEvent, WheelRule};
@@ -21,7 +22,7 @@ use winctl2rust_desktop::hotkeys::{hotkey_to_row, hotkeys_table_schema};
 use winctl2rust_desktop::lnk::parse_lnk_file;
 use winctl2rust_desktop::opentype::parse_font_bytes;
 use winctl2rust_display::edid::{edid_table_from_bytes, edid_table_from_hex, parse_edid_input};
-use winctl2rust_mcp::{build_registry_from_bundle, collect_default_bundle};
+use winctl2rust_mcp::{build_registry_from_bundle, build_registry_with_rollback_store, collect_default_bundle};
 use winctl2rust_report::{
     WinctlReportOptions, append_audit_jsonl, record_action_audit, render_table, write_report, write_report_bundle,
 };
@@ -642,6 +643,9 @@ pub struct McpArgs {
     /// Enable mutating and privileged-mutating MCP actions (still requires confirm_destructive=true)
     #[arg(long)]
     pub allow_mutating: bool,
+    /// Directory where RollbackSnapshot JSON receipts are persisted across restarts
+    #[arg(long, value_name = "PATH")]
+    pub rollback_dir: Option<PathBuf>,
 }
 
 #[derive(Args, Debug, Default)]
@@ -1391,12 +1395,18 @@ pub fn resolve_mcp_policy(cli: &Cli, args: &McpArgs) -> PolicyMode {
 
 fn handle_mcp(cli: &Cli, bundle: &ToolBundle, args: &McpArgs) -> Result<()> {
     let policy = resolve_mcp_policy(cli, args);
-    let registry = build_registry_from_bundle(policy, bundle);
     if args.tools {
+        let registry = build_registry_from_bundle(policy, bundle);
         let tools = registry.list_tools();
         println!("{}", serde_json::to_string_pretty(&tools)?);
         return Ok(());
     }
+    if let Some(ref dir) = args.rollback_dir {
+        let store = Arc::new(RollbackStore::with_dir(dir)?);
+        let registry = build_registry_with_rollback_store(policy, store);
+        return registry.serve_stdio();
+    }
+    let registry = build_registry_from_bundle(policy, bundle);
     registry.serve_stdio()
 }
 

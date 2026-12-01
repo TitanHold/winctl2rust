@@ -1,3 +1,5 @@
+use std::path::{Component, Path};
+
 use guap_mcp::{ActionRiskLevel, McpToolError, RollbackSnapshot, RollbackStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -77,6 +79,28 @@ pub fn validate_r4_compliance(program_or_verb: &str, args: &[String]) -> WinctlR
     Ok(())
 }
 
+pub fn validate_safe_path(raw: &str, field_name: &str) -> WinctlResult<String> {
+    if raw.contains('\0') {
+        return Err(WinctlError::InvalidInput(format!(
+            "{field_name} must not contain NUL bytes"
+        )));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(WinctlError::InvalidInput(format!("{field_name} must not be empty")));
+    }
+    if Path::new(trimmed)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+        || trimmed.split(['/', '\\']).any(|seg| seg == "..")
+    {
+        return Err(WinctlError::InvalidInput(format!(
+            "{field_name} must not contain parent-directory ('..') traversal"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
 fn check_r4_token(field: &str, value: &str) -> WinctlResult<()> {
     let lower = value.to_ascii_lowercase();
     for forbidden in R4_FORBIDDEN_IDENTIFIERS {
@@ -96,6 +120,22 @@ pub fn dry_run_preview(command_id: &str, description: &str, planned_steps: Value
         "command_id": command_id,
         "description": description,
         "plan": planned_steps,
+    })
+}
+
+pub fn dry_run_preview_with_snapshot(
+    command_id: &str,
+    description: &str,
+    planned_steps: Value,
+    snapshot: RollbackSnapshot,
+) -> Value {
+    json!({
+        "dry_run": true,
+        "applied": false,
+        "command_id": command_id,
+        "description": description,
+        "plan": planned_steps,
+        "rollback_snapshot": snapshot,
     })
 }
 

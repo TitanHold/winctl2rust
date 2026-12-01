@@ -7,7 +7,8 @@ use guap_table::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use winctl2rust_core::{
-    WinctlError, WinctlResult, dry_run_preview, record_and_attach_rollback_snapshot, validate_r4_compliance,
+    WinctlError, WinctlResult, dry_run_preview_with_snapshot, record_and_attach_rollback_snapshot,
+    validate_r4_compliance,
 };
 
 use crate::backend::{AppPropertyStorePatch, AudioBackend, RawAppPropertyStoreRecord};
@@ -754,6 +755,40 @@ impl AppAudioConfigUpdateAction {
     pub fn rollback_store(&self) -> &Arc<RollbackStore> {
         &self.rollback_store
     }
+
+    fn build_before_snapshot(&self, trimmed_subkey: &str) -> RollbackSnapshot {
+        let existing = self
+            .backend
+            .read_app_audio_configs()
+            .ok()
+            .and_then(|recs| recs.into_iter().find(|r| r.subkey.eq_ignore_ascii_case(trimmed_subkey)));
+        let decoded_before = existing.as_ref().map(decode_raw_record);
+        let restore_hint = if existing.is_some() {
+            format!(
+                "Restore PolicyConfig\\PropertyStore subkey '{trimmed_subkey}' to captured before_state.decoded via audio_app_config_update"
+            )
+        } else {
+            format!(
+                "Delete newly created PolicyConfig\\PropertyStore subkey '{trimmed_subkey}' via audio_app_config_update with delete_subkey=true"
+            )
+        };
+        RollbackSnapshot::new(
+            self.command_id(),
+            trimmed_subkey,
+            json!({
+                "subkey": trimmed_subkey,
+                "existed_before": existing.is_some(),
+                "default_value": existing.as_ref().map(|r| r.default_value.as_str()),
+                "decoded": decoded_before,
+                "raw_blob_3_hex": existing.as_ref().and_then(|r| r.blob_3_volume.as_deref()).map(to_hex),
+                "raw_blob_4_hex": existing.as_ref().and_then(|r| r.blob_4_channels.as_deref()).map(to_hex),
+                "raw_blob_5_hex": existing.as_ref().and_then(|r| r.blob_5_mute.as_deref()).map(to_hex),
+                "raw_1sps_container_hex": existing.as_ref().and_then(|r| r.raw_1sps_container.as_deref()).map(to_hex),
+            }),
+            restore_hint,
+            true,
+        )
+    }
 }
 
 impl ActionCommand for AppAudioConfigUpdateAction {
@@ -781,6 +816,158 @@ impl ActionCommand for AppAudioConfigUpdateAction {
             },
             "required": ["subkey"]
         })
+    }
+
+    fn supports_rollback(&self) -> bool {
+        true
+    }
+
+    fn rollback(&self, snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, McpToolError> {
+        if snapshot.action != self.command_id() {
+            return Err(McpToolError::InvalidParams(format!(
+                "snapshot action '{}' does not match '{}'",
+                snapshot.action,
+                self.command_id()
+            )));
+        }
+        if !snapshot.restorable {
+            return Err(McpToolError::InvalidParams(format!(
+                "rollback snapshot '{}' for '{}' is not restorable",
+                snapshot.snapshot_id, snapshot.action
+            )));
+        }
+        let raw_subkey = snapshot
+            .before_state
+            .get("subkey")
+            .and_then(Value::as_str)
+            .ok_or_else(|| McpToolError::InvalidParams("snapshot missing 'before_state.subkey'".to_string()))?;
+        let subkey = validate_property_store_subkey(raw_subkey).map_err(McpToolError::from)?;
+        let existed_before = snapshot
+            .before_state
+            .get("existed_before")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let patch = if existed_before {
+            let decoded: DecodedAppConfigEntry = snapshot
+                .before_state
+                .get("decoded")
+                .cloned()
+                .ok_or_else(|| McpToolError::InvalidParams("snapshot missing 'before_state.decoded'".to_string()))
+                .and_then(|v| {
+                    serde_json::from_value(v)
+                        .map_err(|e| McpToolError::InvalidParams(format!("invalid 'before_state.decoded': {e}")))
+                })?;
+            let default_value = snapshot
+                .before_state
+                .get("default_value")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let raw_b3 = optional_hex_bytes(&snapshot.before_state, "raw_blob_3_hex")?;
+            let raw_b4 = optional_hex_bytes(&snapshot.before_state, "raw_blob_4_hex")?;
+            let raw_b5 = optional_hex_bytes(&snapshot.before_state, "raw_blob_5_hex")?;
+            let raw_1sps = match optional_hex_bytes(&snapshot.before_state, "raw_1sps_container_hex")? {
+                Some(v) => Some(v),
+                None => optional_hex_bytes(&snapshot.before_state, "raw_1sps_container")?,
+            };
+            let has_raw_b3_key = snapshot.before_state.get("raw_blob_3_hex").is_some();
+            let has_raw_b4_key = snapshot.before_state.get("raw_blob_4_hex").is_some();
+            let has_raw_b5_key = snapshot.before_state.get("raw_blob_5_hex").is_some();
+            let has_raw_1sps_key = snapshot.before_state.get("raw_1sps_container_hex").is_some()
+                || snapshot.before_state.get("raw_1sps_container").is_some();
+
+            AppPropertyStorePatch {
+                volume_scalar: if raw_b3.is_some() || !has_raw_b3_key {
+                    decoded.volume_scalar
+                } else {
+                    None
+                },
+                channel_volumes: if raw_b4.is_some() || !has_raw_b4_key {
+                    if decoded.channel_balances.is_empty() {
+                        None
+                    } else {
+                        Some(decoded.channel_balances)
+                    }
+                } else {
+                    None
+                },
+                muted: if raw_b5.is_some() || !has_raw_b5_key {
+                    decoded.muted
+                } else {
+                    None
+                },
+                delete_subkey: false,
+                default_value,
+                raw_1sps_container: raw_1sps.clone(),
+                raw_blob_3: raw_b3.clone(),
+                raw_blob_4: raw_b4.clone(),
+                raw_blob_5: raw_b5.clone(),
+                clear_volume: has_raw_b3_key && raw_b3.is_none(),
+                clear_channels: has_raw_b4_key && raw_b4.is_none(),
+                clear_mute: has_raw_b5_key && raw_b5.is_none(),
+                clear_1sps_container: has_raw_1sps_key && raw_1sps.is_none(),
+            }
+        } else {
+            AppPropertyStorePatch {
+                delete_subkey: true,
+                ..AppPropertyStorePatch::default()
+            }
+        };
+
+        let currently_exists = self
+            .backend
+            .read_app_audio_configs()
+            .ok()
+            .is_some_and(|recs| recs.iter().any(|r| r.subkey.eq_ignore_ascii_case(subkey)));
+
+        if dry_run {
+            return Ok(json!({
+                "dry_run": true,
+                "applied": false,
+                "rolled_back": false,
+                "action": self.command_id(),
+                "snapshot_id": snapshot.snapshot_id,
+                "target": snapshot.target,
+                "plan": {
+                    "subkey": subkey,
+                    "existed_before": existed_before,
+                    "currently_exists": currently_exists,
+                    "patch": patch,
+                }
+            }));
+        }
+
+        if !existed_before && !currently_exists {
+            return Ok(json!({
+                "dry_run": false,
+                "applied": false,
+                "rolled_back": true,
+                "action": self.command_id(),
+                "snapshot_id": snapshot.snapshot_id,
+                "target": snapshot.target,
+                "restored": {
+                    "subkey": subkey,
+                    "already_absent": true,
+                }
+            }));
+        }
+
+        self.backend
+            .write_app_audio_config(subkey, &patch)
+            .map_err(McpToolError::from)?;
+        Ok(json!({
+            "dry_run": false,
+            "applied": true,
+            "rolled_back": true,
+            "action": self.command_id(),
+            "snapshot_id": snapshot.snapshot_id,
+            "target": snapshot.target,
+            "restored": {
+                "subkey": subkey,
+                "existed_before": existed_before,
+                "patch": patch,
+            }
+        }))
     }
 
     fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
@@ -815,7 +1002,10 @@ impl ActionCommand for AppAudioConfigUpdateAction {
             channel_volumes: req.channel_balances.clone(),
             muted: req.muted,
             delete_subkey: req.delete_subkey,
+            ..AppPropertyStorePatch::default()
         };
+
+        let snapshot = self.build_before_snapshot(trimmed_subkey);
 
         if dry_run {
             let blob_3_hex = patch
@@ -830,7 +1020,7 @@ impl ActionCommand for AppAudioConfigUpdateAction {
                 .transpose()
                 .map_err(McpToolError::from)?;
             let blob_5_hex = patch.muted.map(|m| to_hex(&encode_propvar_bool(m)));
-            return Ok(dry_run_preview(
+            return Ok(dry_run_preview_with_snapshot(
                 self.command_id(),
                 "Preview PolicyConfig\\PropertyStore registry binary blob update without writing HKCU",
                 json!({
@@ -840,38 +1030,9 @@ impl ActionCommand for AppAudioConfigUpdateAction {
                     "encoded_blob_4_hex": blob_4_hex,
                     "encoded_blob_5_hex": blob_5_hex,
                 }),
+                snapshot,
             ));
         }
-
-        let existing = self
-            .backend
-            .read_app_audio_configs()
-            .ok()
-            .and_then(|recs| recs.into_iter().find(|r| r.subkey.eq_ignore_ascii_case(trimmed_subkey)));
-        let decoded_before = existing.as_ref().map(decode_raw_record);
-        let restore_hint = if existing.is_some() {
-            format!(
-                "Restore PolicyConfig\\PropertyStore subkey '{trimmed_subkey}' to captured before_state.decoded via audio_app_config_update"
-            )
-        } else {
-            format!(
-                "Delete newly created PolicyConfig\\PropertyStore subkey '{trimmed_subkey}' via audio_app_config_update with delete_subkey=true"
-            )
-        };
-        let snapshot = RollbackSnapshot::new(
-            self.command_id(),
-            trimmed_subkey,
-            json!({
-                "subkey": trimmed_subkey,
-                "existed_before": existing.is_some(),
-                "decoded": decoded_before,
-                "raw_blob_3_hex": existing.as_ref().and_then(|r| r.blob_3_volume.as_deref()).map(to_hex),
-                "raw_blob_4_hex": existing.as_ref().and_then(|r| r.blob_4_channels.as_deref()).map(to_hex),
-                "raw_blob_5_hex": existing.as_ref().and_then(|r| r.blob_5_mute.as_deref()).map(to_hex),
-            }),
-            restore_hint,
-            true,
-        );
 
         self.backend
             .write_app_audio_config(trimmed_subkey, &patch)
@@ -891,4 +1052,33 @@ impl ActionCommand for AppAudioConfigUpdateAction {
 
 fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ")
+}
+
+fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, McpToolError> {
+    let clean: String = hex.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if !clean.len().is_multiple_of(2) {
+        return Err(McpToolError::InvalidParams(format!(
+            "hex payload has odd length {}",
+            clean.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for pair in clean.as_bytes().as_chunks::<2>().0 {
+        let s = std::str::from_utf8(pair)
+            .map_err(|_| McpToolError::InvalidParams("non-UTF-8 byte in hex payload".to_string()))?;
+        let byte =
+            u8::from_str_radix(s, 16).map_err(|_| McpToolError::InvalidParams(format!("invalid hex byte '{s}'")))?;
+        out.push(byte);
+    }
+    Ok(out)
+}
+
+fn optional_hex_bytes(obj: &Value, key: &str) -> Result<Option<Vec<u8>>, McpToolError> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => decode_hex_bytes(s).map(Some),
+        Some(_) => Err(McpToolError::InvalidParams(format!(
+            "snapshot 'before_state.{key}' must be a hex string or null"
+        ))),
+    }
 }
