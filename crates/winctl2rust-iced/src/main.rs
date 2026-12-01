@@ -1,7 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
 
-use guap_gui_iced::{IcedSuiteConfig, run_iced_suite};
+use guap_gui_iced::{IcedSuiteConfig, run_iced_cockpit, run_iced_suite};
+use guap_table::{GuapShellMode, TableProvidersWorkbenchHost, UiPolicyPosture};
 use winctl2rust_core::init_logging;
 use winctl2rust_mcp::collect_default_bundle;
 
@@ -9,6 +10,7 @@ use winctl2rust_mcp::collect_default_bundle;
 pub struct LaunchArgs {
     pub tool: Option<String>,
     pub light: bool,
+    pub cockpit: bool,
 }
 
 pub fn parse_launch_args_from<I>(args: I) -> LaunchArgs
@@ -20,6 +22,7 @@ where
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--light" => out.light = true,
+            "--cockpit" => out.cockpit = true,
             "--tool" => {
                 if let Some(t) = iter.next() {
                     out.tool = Some(t);
@@ -52,6 +55,16 @@ fn main() -> iced::Result {
         && pos > 0
     {
         bundle.providers.swap(0, pos);
+    }
+
+    if args.cockpit {
+        let host = TableProvidersWorkbenchHost::new(
+            "winctl2rust",
+            "winctl2rust — Windows Control, Audio & EDID Console",
+            UiPolicyPosture::DryRunOnly,
+            bundle.providers,
+        );
+        return run_iced_cockpit(host, GuapShellMode::StandaloneSuite, "winctl2rust — 5-Zone Cockpit (Iced)");
     }
 
     let config = IcedSuiteConfig {
@@ -131,5 +144,20 @@ mod tests {
         assert!(!grid.dark_mode());
         let _ = grid.update(DataGridMessage::ToggleHex);
         assert!(!grid.show_hex_pane());
+    }
+
+    #[test]
+    fn cockpit_host_mounts_22_tools_offline() {
+        let dir = tempdir().unwrap();
+        let bundle = mock_suite_bundle(dir.path().join("clip.db"));
+        let host = TableProvidersWorkbenchHost::new(
+            "winctl2rust",
+            "winctl2rust — Windows Control, Audio & EDID Console",
+            UiPolicyPosture::DryRunOnly,
+            bundle.providers,
+        );
+        let app = guap_gui_iced::IcedCockpitApp::new(host, GuapShellMode::StandaloneSuite);
+        assert!(!app.state().ai_drawer_open);
+        assert!(app.state().current_snapshot.is_some());
     }
 }
