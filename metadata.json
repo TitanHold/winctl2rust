@@ -20,206 +20,569 @@
     "Policy-gated stdio MCP JSON-RPC 2.0 server, dual Win32/Iced GUIs & Merkle audit exports"
   ],
   "mcp_tools_count": 40,
+  "target_mode": "dual",
+  "supported_os": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "requires_elevation_live": false,
+  "offline_args": [
+    "--target"
+  ],
+  "unavailable_reason_offline": null,
   "tools": [
     {
       "id": "audio_app_config",
       "readOnly": true,
-      "summary": "Inspect per-application Windows PolicyConfig\\PropertyStore audio settings"
+      "summary": "Inspect per-application Windows PolicyConfig\\PropertyStore audio settings",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Inspects live Windows PolicyConfig\\PropertyStore per-application audio settings."
     },
     {
       "id": "audio_ctl_status",
       "readOnly": true,
-      "summary": "Inspect CoreAudio CLI verb grammar and live resolvable target selectors"
+      "summary": "Inspect CoreAudio CLI verb grammar and live resolvable target selectors",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Queries live Windows CoreAudio MMDeviceAPI endpoints and sessions."
     },
     {
       "id": "audio_view",
       "readOnly": true,
-      "summary": "Enumerate CoreAudio endpoints, topology subunits, and per-application audio sessions"
+      "summary": "Enumerate CoreAudio endpoints, topology subunits, and per-application audio sessions",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Enumerates live Windows CoreAudio endpoints, topology subunits, and sessions."
     },
     {
       "id": "audio_wheel_rules",
       "readOnly": true,
-      "summary": "Inspect mouse wheel and modifier volume rules (in-process WM_INPUT engine)"
+      "summary": "Inspect mouse wheel and modifier volume rules (in-process WM_INPUT engine)",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Inspects live desktop WM_INPUT mouse-wheel volume hook rules."
     },
     {
       "id": "cmd_atnow_tasks",
       "readOnly": true,
-      "summary": "List Windows Task Scheduler v2 tasks in the root folder"
+      "summary": "List Windows Task Scheduler v2 tasks in the root folder",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Lists live Windows Task Scheduler v2 tasks via ITaskService COM."
     },
     {
       "id": "cmd_from_proc_candidates",
       "readOnly": true,
-      "summary": "Enumerate candidate parent processes for parent-attributed launch via ToolHelp32"
+      "summary": "Enumerate candidate parent processes for parent-attributed launch via ToolHelp32",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Enumerates live Win32 processes via ToolHelp32 for parent-PID attribution."
     },
     {
       "id": "cmd_run_profiles",
       "readOnly": true,
-      "summary": "Inspect and validate process launch profiles"
+      "summary": "Inspect and validate process launch profiles",
+      "target_mode": "dual",
+      "is_mutating": false,
+      "offline_args": [
+        "--profile"
+      ],
+      "supported_os": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": null
     },
     {
       "id": "cmd_script_preview",
       "readOnly": true,
-      "summary": "Parse and preview command script DSL statements (non-hooking pure-Rust parser)"
+      "summary": "Parse and preview command script DSL statements (non-hooking pure-Rust parser)",
+      "target_mode": "dual",
+      "is_mutating": false,
+      "offline_args": [
+        "--script"
+      ],
+      "supported_os": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": null
     },
     {
       "id": "desktop_clip_hist",
       "readOnly": true,
-      "summary": "Browse local SQLite clipboard history archive"
+      "summary": "Browse local SQLite clipboard history archive",
+      "target_mode": "dual",
+      "is_mutating": false,
+      "offline_args": [
+        "--db"
+      ],
+      "supported_os": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": null
     },
     {
       "id": "desktop_clipboard",
       "readOnly": true,
-      "summary": "Inspect active Windows clipboard formats, byte sizes, SHA-256 hashes, and previews"
+      "summary": "Inspect active Windows clipboard formats, byte sizes, SHA-256 hashes, and previews",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Reads volatile live Windows system clipboard memory."
     },
     {
       "id": "desktop_ctrl_export",
       "readOnly": true,
-      "summary": "Read SysListView32/SysTreeView32/ListBox/ComboBox text via non-injecting cross-process messages"
+      "summary": "Read SysListView32/SysTreeView32/ListBox/ComboBox text via non-injecting cross-process messages",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Reads live Win32 SysListView32/SysTreeView32 controls via cross-process messages."
     },
     {
       "id": "desktop_fonts",
       "readOnly": true,
-      "summary": "Enumerate installed Windows fonts and decode OpenType name/OS2 tables"
+      "summary": "Enumerate installed Windows fonts and decode OpenType name/OS2 tables",
+      "target_mode": "dual",
+      "is_mutating": false,
+      "offline_args": [
+        "--font-dir"
+      ],
+      "supported_os": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": null
     },
     {
       "id": "desktop_hotkeys",
       "readOnly": true,
-      "summary": "Probe global hotkeys via RegisterHotKey and decode [MS-SHLLINK] .lnk wHotKey bindings"
+      "summary": "Probe global hotkeys via RegisterHotKey and decode [MS-SHLLINK] .lnk wHotKey bindings",
+      "target_mode": "dual",
+      "is_mutating": false,
+      "offline_args": [
+        "--config"
+      ],
+      "supported_os": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": null
     },
     {
       "id": "desktop_keys",
       "readOnly": true,
-      "summary": "Inspect virtual key pressed/toggled states, scan codes, and localized key names"
+      "summary": "Inspect virtual key pressed/toggled states, scan codes, and localized key names",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Queries live keyboard virtual-key pressed/toggled state."
     },
     {
       "id": "desktop_props",
       "readOnly": true,
-      "summary": "Inspect top-level and child window properties, styles, bounds, and owning process"
+      "summary": "Inspect top-level and child window properties, styles, bounds, and owning process",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Queries live Win32 HWND properties, styles, and owning processes."
     },
     {
       "id": "desktop_tree",
       "readOnly": true,
-      "summary": "Walk recursive HWND parent/child window trees and inspect control IDs, classes, and text"
+      "summary": "Walk recursive HWND parent/child window trees and inspect control IDs, classes, and text",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Walks live Win32 parent/child HWND window hierarchy."
     },
     {
       "id": "desktop_webcam",
       "readOnly": true,
-      "summary": "Enumerate Media Foundation video capture devices and native frame capabilities"
+      "summary": "Enumerate Media Foundation video capture devices and native frame capabilities",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Enumerates live Media Foundation video capture devices."
     },
     {
       "id": "desktop_windows",
       "readOnly": true,
-      "summary": "List open top-level windows with placement state and bounds"
+      "summary": "List open top-level windows with placement state and bounds",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Lists open live Win32 top-level windows."
     },
     {
       "id": "display_ddc_vcp",
       "readOnly": true,
-      "summary": "Query DDC/CI VCP features and MCCS 2.2a monitor capabilities"
+      "summary": "Query DDC/CI VCP features and MCCS 2.2a monitor capabilities",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Queries live physical monitor DDC/CI VCP capabilities over I2C."
     },
     {
       "id": "display_edid",
       "readOnly": true,
-      "summary": "Parse and inspect VESA EDID 1.3/1.4 and CEA-861 monitor descriptor blocks"
+      "summary": "Parse and inspect VESA EDID 1.3/1.4 and CEA-861 monitor descriptor blocks",
+      "target_mode": "dual",
+      "is_mutating": false,
+      "offline_args": [
+        "--raw-edid"
+      ],
+      "supported_os": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": null
     },
     {
       "id": "display_info",
       "readOnly": true,
-      "summary": "Correlate live DisplayConfig monitor targets with EDID serials, gamma, primaries, and max timings"
+      "summary": "Correlate live DisplayConfig monitor targets with EDID serials, gamma, primaries, and max timings",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Queries live Win32 DisplayConfig monitor targets and timings."
     },
     {
       "id": "display_monitors",
       "readOnly": true,
-      "summary": "Enumerate multi-monitor topology, resolution, DPI scale, orientation, and primary display"
+      "summary": "Enumerate multi-monitor topology, resolution, DPI scale, orientation, and primary display",
+      "target_mode": "live-host",
+      "is_mutating": false,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Enumerates live Win32 multi-monitor topology and DPI scaling."
     },
     {
       "id": "audio_app_config_update",
       "readOnly": false,
-      "summary": "Update or remove per-application PolicyConfig\\PropertyStore binary volume/mute/channel blobs"
+      "summary": "Update or remove per-application PolicyConfig\\PropertyStore binary volume/mute/channel blobs",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Modifies live Windows PolicyConfig\\PropertyStore audio blobs."
     },
     {
       "id": "audio_ctl",
       "readOnly": false,
-      "summary": "Parse and execute CoreAudio CLI control verbs against CoreAudio endpoints and sessions"
+      "summary": "Parse and execute CoreAudio CLI control verbs against CoreAudio endpoints and sessions",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Executes live CoreAudio volume/mute/role control commands."
     },
     {
       "id": "audio_view_control",
       "readOnly": false,
-      "summary": "Control CoreAudio endpoint/session volume, mute, default roles, and device enable/disable state"
+      "summary": "Control CoreAudio endpoint/session volume, mute, default roles, and device enable/disable state",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Modifies live CoreAudio endpoint/session volume, mute, or device state."
     },
     {
       "id": "audio_wheel",
       "readOnly": false,
-      "summary": "Evaluate or apply mouse wheel and modifier volume rules via in-process WM_INPUT (no DLL injection)"
+      "summary": "Evaluate or apply mouse wheel and modifier volume rules via in-process WM_INPUT (no DLL injection)",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Applies live WM_INPUT mouse-wheel volume rules in active desktop session."
     },
     {
       "id": "cmd_atnow",
       "readOnly": false,
-      "summary": "Schedule or dry-run preview a one-shot delayed task via Windows Task Scheduler v2 ITaskService"
+      "summary": "Schedule or dry-run preview a one-shot delayed task via Windows Task Scheduler v2 ITaskService",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Schedules a delayed task on live Windows Task Scheduler v2."
     },
     {
       "id": "cmd_from_proc",
       "readOnly": false,
-      "summary": "Launch a child process with parent-process attribution via PROC_THREAD_ATTRIBUTE_PARENT_PROCESS (non-injecting)"
+      "summary": "Launch a child process with parent-process attribution via PROC_THREAD_ATTRIBUTE_PARENT_PROCESS (non-injecting)",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Launches a live child process with PROC_THREAD_ATTRIBUTE_PARENT_PROCESS."
     },
     {
       "id": "cmd_run",
       "readOnly": false,
-      "summary": "Launch or dry-run preview an executable using a launch profile"
+      "summary": "Launch or dry-run preview an executable using a launch profile",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Launches a live executable process on the host OS."
     },
     {
       "id": "cmd_run_validate",
       "readOnly": true,
-      "summary": "Read-only parser and validator for JSON or INI launch profiles"
+      "summary": "Read-only parser and validator for JSON or INI launch profiles",
+      "target_mode": "dual",
+      "is_mutating": false,
+      "offline_args": [
+        "--profile"
+      ],
+      "supported_os": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": null
     },
     {
       "id": "cmd_script",
       "readOnly": false,
-      "summary": "Parse, dry-run preview, or execute command script DSL lines without DLL injection or API hooking"
+      "summary": "Parse, dry-run preview, or execute command script DSL lines without DLL injection or API hooking",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Executes live Win32 window/input automation DSL commands."
     },
     {
       "id": "cmd_script_parse",
       "readOnly": true,
-      "summary": "Read-only parser and R4 validator for command script DSL inputs"
+      "summary": "Read-only parser and R4 validator for command script DSL inputs",
+      "target_mode": "dual",
+      "is_mutating": false,
+      "offline_args": [
+        "--script"
+      ],
+      "supported_os": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": null
     },
     {
       "id": "desktop_clip_hist_control",
       "readOnly": false,
-      "summary": "Capture, restore, delete, clear, or export/import local SQLite/JSON clipboard history"
+      "summary": "Capture, restore, delete, clear, or export/import local SQLite/JSON clipboard history",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Captures, restores, or modifies local clipboard history and live clipboard."
     },
     {
       "id": "desktop_clipboard_control",
       "readOnly": false,
-      "summary": "Clear the Windows clipboard or set CF_UNICODETEXT content"
+      "summary": "Clear the Windows clipboard or set CF_UNICODETEXT content",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Clears or overwrites live Windows system clipboard."
     },
     {
       "id": "desktop_props_control",
       "readOnly": false,
-      "summary": "Control window visibility, enabled state, topmost z-order, opacity, or close via Win32 APIs"
+      "summary": "Control window visibility, enabled state, topmost z-order, opacity, or close via Win32 APIs",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Modifies live Win32 HWND visibility, z-order, opacity, or state."
     },
     {
       "id": "desktop_tree_control",
       "readOnly": false,
-      "summary": "Update child/control window text, size, position, or visibility"
+      "summary": "Update child/control window text, size, position, or visibility",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Modifies live Win32 child control text, size, position, or visibility."
     },
     {
       "id": "desktop_webcam_capture",
       "readOnly": false,
-      "summary": "Capture a still frame from a Media Foundation webcam and save as 24-bit BMP or P6 PPM"
+      "summary": "Capture a still frame from a Media Foundation webcam and save as 24-bit BMP or P6 PPM",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Captures live still frames from a Media Foundation webcam device."
     },
     {
       "id": "desktop_windows_control",
       "readOnly": false,
-      "summary": "Minimize, maximize, restore, focus, or close an open window"
+      "summary": "Minimize, maximize, restore, focus, or close an open window",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Minimizes, maximizes, focuses, or closes live Win32 windows."
     },
     {
       "id": "display_ddc_set",
       "readOnly": false,
-      "summary": "Set a DDC/CI VCP feature value on a physical monitor"
+      "summary": "Set a DDC/CI VCP feature value on a physical monitor",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Sends DDC/CI VCP commands to alter live physical monitor settings."
     },
     {
       "id": "display_monitors_apply",
       "readOnly": false,
-      "summary": "Apply multi-monitor display topology changes (primary, enable/disable, move, resolution, orientation, save/load profile)"
+      "summary": "Apply multi-monitor display topology changes (primary, enable/disable, move, resolution, orientation, save/load profile)",
+      "target_mode": "live-host",
+      "is_mutating": true,
+      "offline_args": [],
+      "supported_os": [
+        "windows"
+      ],
+      "requires_elevation_live": false,
+      "unavailable_reason_offline": "Applies live DisplayConfig multi-monitor resolution/orientation changes."
     }
   ]
 }
