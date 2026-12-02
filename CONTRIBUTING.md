@@ -19,7 +19,7 @@ The workspace targets a 10-crate modular architecture (staged across M3.1–M3.4
 ## Development Workflow
 
 1. Fork and clone the repository alongside `guap-kit`.
-2. Ensure you have Rust 1.88+ (`edition = "2024"`, `resolver = "2"`).
+2. Ensure you have Rust 1.89+ (`edition = "2024"`, `resolver = "2"`).
 3. Create a feature branch (`git checkout -b feature/my-enhancement`).
 4. Run formatting, checks, linter, and tests:
    ```bash

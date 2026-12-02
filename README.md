@@ -14,7 +14,7 @@ Ready-to-submit **WinGet** & **Homebrew** manifests live in [`packaging/`](packa
 1. **`winctl2rust-win32`** (**WinSafe `0.0.29`**) — Native zero-GPU Win32 virtual list console (`LVS_OWNERDATA`, ComCtl v6, Per-Monitor DPI v2).
 2. **`winctl2rust-iced`** (**Iced `0.14`**) — Cross-platform GUI (`wgpu` + `tiny-skia` CPU fallback) supporting offline EDID/DSL/OpenType/`.lnk` analysis across OSes.
 3. **`winctl2rust`** — Unified `clap 4.6` CLI (`cmd`, `audio`, `display`, `desktop`, `export`, `mcp`, `gui`, `catalog`) with `--dry-run` previews and `--allow-mutating --confirm-destructive` mutation gates.
-4. **`winctl2rust-mcp`** — Policy-gated JSON-RPC 2.0 (`2024-11-05`) `stdio` MCP server exposing **40 tools** (**24** read-only + **16** mutating/privileged-mutating under `ReadOnlyOnly` default `-32003` enforcement).
+4. **`winctl2rust-mcp`** — Policy-gated JSON-RPC 2.0 (`2024-11-05`) `stdio` MCP server exposing **40 tools** (**24** read-only + **16** mutating/privileged-mutating under `ReadOnlyOnly` default `-32003` enforcement), evaluating `-32003` policy gates ahead of `-32602` JSON Schema validation, advertising `capabilities.experimental.guapRollback = true`, persisting snapshots via `--rollback-dir <PATH>`, and wiring **14** compensating `guap/rollback` handlers (**2** irreversible actions fail closed) plus **4** mid-flight batch recovery paths.
 
 ---
 
@@ -101,6 +101,7 @@ winctl2rust/
 - **Zero API Hooking**: Excludes `RunAsDate`, Detours, EAT/IAT patching, and external-DLL `SetWindowsHookExW` injection. (`audio wheel` supports safe non-injecting `WM_INPUT` raw-input and same-process `WH_MOUSE_LL` listener modes without injecting external DLLs.)
 - **Zero Remote Thread Injection**: Excludes `CreateRemoteThread`, `NtCreateThreadEx`, `QueueUserAPC`, and `WriteProcessMemory` code injection. (`desktop ctrl-export` uses strictly passive data-struct `SendMessageTimeoutW` / `VirtualAllocEx` buffer reads for `LVITEMW`/`TVITEMW`/`HDITEMW` controls, with zero executable code.)
 - **Zero Credential Dumping & Retired Tools**: Strictly excludes `cred2rust` tools and all 39 retired legacy utilities.
+- **Schema Parity, `guap/rollback` & Mid-Flight Recovery**: Evaluates `-32003` policy gates before `-32602` JSON Schema validation (including flat `LaunchProfile` keys on `cmd_run`/`cmd_run_validate`, structured `run_at` on `cmd_atnow`, and mixed audio args), advertises `capabilities.experimental.guapRollback = true`, and supports `--rollback-dir <PATH>` on both `winctl2rust-mcp` and `winctl2rust mcp`. **14** mutating actions implement compensating `ActionCommand::rollback()` (`cmd_run` and `cmd_from_proc` emit `restorable: false`), and **4** multi-item pipelines perform mid-flight recovery on partial failure: `cmd_script` and `audio_wheel` (reverse-order step rollback), `desktop_clip_hist_control` `capture_current` (atomic SQLite batch insertion), and `display_monitors_apply` (`apply_staged_display_sequence` prior-profile restore).
 
 ---
 
@@ -126,6 +127,7 @@ winctl2rust gui              # Native Win32 virtual list GUI (winctl2rust-win32)
 winctl2rust gui --iced       # Cross-platform Iced 0.14 GUI (winctl2rust-iced)
 winctl2rust mcp --tools      # Dump JSON Schemas for all 40 MCP endpoints
 winctl2rust-mcp              # Start ReadOnlyOnly JSON-RPC 2.0 stdio server (see mcp.json)
+winctl2rust-mcp --allow-mutating --rollback-dir ./rollbacks  # Persist RollbackSnapshots across restarts
 ```
 
 ---
