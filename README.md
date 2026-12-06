@@ -8,6 +8,8 @@ Part of the **GUAP** Ecosystem (`guap.ca`) • [**Project Hub & Web Documentatio
 [![GUI: WinSafe Win32 + Iced 0.14](https://img.shields.io/badge/GUI-WinSafe%20Win32%20%2B%20Iced%200.14-cyan.svg)](crates/winctl2rust-win32)
 [![MCP: stdio JSON-RPC](https://img.shields.io/badge/MCP-stdio%20JSON--RPC%202.0-purple.svg)](crates/winctl2rust-mcp)
 
+> **Status: Active Development — Not Ready for Public Use**
+
 Ready-to-submit **WinGet** & **Homebrew** manifests live in [`packaging/`](packaging/README.md).
 
 **`winctl2rust`** is a 100% pure-Rust suite of 22 non-hooking Windows control, CoreAudio, DDC/CI & VESA EDID display, and desktop inspection utilities on top of [`guap-kit`](https://github.com/adpaolucci/guap-kit):
