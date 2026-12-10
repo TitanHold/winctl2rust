@@ -39,7 +39,7 @@ winctl2rust/
 ├── Cargo.toml                  # 10-crate workspace (Edition 2024, MSRV 1.89, Apache-2.0)
 ├── deny.toml                   # cargo-deny license & advisory policy
 ├── mcp.json / smithery.yaml    # MCP & Smithery manifests (40 endpoints)
-├── metadata.json               # Machine-readable 22-tool suite manifest
+├── metadata.json               # Machine-readable manifest of the 40 MCP tools
 ├── packaging/                  # WinGet & Homebrew manifests
 └── crates/
     ├── winctl2rust-core/       # `#![forbid(unsafe_code)]` ExecutionOptions, R4 guards, privilege probe, 22-tool catalog
