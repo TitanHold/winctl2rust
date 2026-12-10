@@ -5,11 +5,11 @@ PackageVersion: 0.1.0
 PackageLocale: en-US
 Publisher: adpaolucci
 PublisherUrl: https://github.com/adpaolucci
-PublisherSupportUrl: https://github.com/adpaolucci/winctl2rust/issues
+PublisherSupportUrl: https://github.com/TitanHold/winctl2rust/issues
 PackageName: Winctl2Rust
 PackageUrl: https://guap.ca/winctl2rust/
 License: Apache-2.0
-LicenseUrl: https://github.com/adpaolucci/winctl2rust/blob/main/LICENSE
+LicenseUrl: https://github.com/TitanHold/winctl2rust/blob/main/LICENSE
 Copyright: Copyright (c) 2026 adpaolucci
 ShortDescription: 100% pure-Rust non-hooking Windows command, CoreAudio, display DDC/CI & EDID, desktop automation, CLI, dual GUI, and MCP suite.
 Description: >-
@@ -28,9 +28,9 @@ Tags:
   - cli
   - gui
   - mcp
-ReleaseNotesUrl: https://github.com/adpaolucci/winctl2rust/releases/tag/v0.1.0
+ReleaseNotesUrl: https://github.com/TitanHold/winctl2rust/releases/tag/v0.1.0
 Documentations:
   - DocumentLabel: Project Wiki
-    DocumentUrl: https://github.com/adpaolucci/winctl2rust/wiki
+    DocumentUrl: https://github.com/TitanHold/winctl2rust/wiki
 ManifestType: defaultLocale
 ManifestVersion: 1.9.0

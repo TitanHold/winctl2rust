@@ -2,7 +2,7 @@
   "name": "Winctl2Rust Windows Control & Automation Console",
   "version": "0.1.0",
   "description": "100% pure-Rust non-hooking Windows command launcher, CoreAudio volume/rule controller, DDC/CI & EDID display manager, desktop/clipboard/font/webcam inspector, CLI, dual Win32/Iced GUIs, and policy-gated MCP server.",
-  "repository": "https://github.com/adpaolucci/winctl2rust",
+  "repository": "https://github.com/TitanHold/winctl2rust",
   "homepage": "https://guap.ca/winctl2rust/",
   "license": "Apache-2.0",
   "binaries": [

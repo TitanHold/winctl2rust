@@ -1,6 +1,6 @@
 # `winctl2rust` — 22-Tool Pure-Rust Non-Hooking Windows Control, CoreAudio, Display & Desktop Suite
 
-Part of the **GUAP** Ecosystem (`guap.ca`) • [**Project Hub & Web Documentation: https://guap.ca/winctl2rust/**](https://guap.ca/winctl2rust/) • [**Project Wiki**](https://github.com/adpaolucci/winctl2rust/wiki)
+Part of the **GUAP** Ecosystem (`guap.ca`) • [**Project Hub & Web Documentation: https://guap.ca/winctl2rust/**](https://guap.ca/winctl2rust/) • [**Project Wiki**](https://github.com/TitanHold/winctl2rust/wiki)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Rust: 2024](https://img.shields.io/badge/Rust-2024%20(1.89%2B)-orange.svg)](Cargo.toml)
@@ -12,7 +12,7 @@ Part of the **GUAP** Ecosystem (`guap.ca`) • [**Project Hub & Web Documentatio
 
 Ready-to-submit **WinGet** & **Homebrew** manifests live in [`packaging/`](packaging/README.md).
 
-**`winctl2rust`** is a 100% pure-Rust suite of 22 non-hooking Windows control, CoreAudio, DDC/CI & VESA EDID display, and desktop inspection utilities on top of [`guap-kit`](https://github.com/adpaolucci/guap-kit):
+**`winctl2rust`** is a 100% pure-Rust suite of 22 non-hooking Windows control, CoreAudio, DDC/CI & VESA EDID display, and desktop inspection utilities on top of [`guap-kit`](https://github.com/TitanHold/guap-kit):
 1. **`winctl2rust-win32`** (**WinSafe `0.0.29`**) — Native zero-GPU Win32 virtual list console (`LVS_OWNERDATA`, ComCtl v6, Per-Monitor DPI v2).
 2. **`winctl2rust-iced`** (**Iced `0.14`**) — Cross-platform GUI (`wgpu` + `tiny-skia` CPU fallback) supporting offline EDID/DSL/OpenType/`.lnk` analysis across OSes.
 3. **`winctl2rust`** — Unified `clap 4.6` CLI (`cmd`, `audio`, `display`, `desktop`, `export`, `mcp`, `gui`, `catalog`) with `--dry-run` previews and `--allow-mutating --confirm-destructive` mutation gates.
@@ -147,17 +147,17 @@ cargo build --workspace --release --offline --locked
 
 ## Wiki Documentation
 
-Browse the full [`winctl2rust` Project Wiki](https://github.com/adpaolucci/winctl2rust/wiki):
-- [Architecture](https://github.com/adpaolucci/winctl2rust/wiki/Architecture)
-- [Non-Hooking Automation & 22-Tool Matrix](https://github.com/adpaolucci/winctl2rust/wiki/Non-Hooking-Automation-and-22-Tool-Matrix)
-- [CLI Reference](https://github.com/adpaolucci/winctl2rust/wiki/CLI-Reference)
-- [Dual-GUI Guide (Win32 & Iced)](https://github.com/adpaolucci/winctl2rust/wiki/Dual-GUI-Guide)
-- [GUI Framework Decision & Comparison](https://github.com/adpaolucci/winctl2rust/wiki/GUI-Framework-Decision-and-Comparison)
-- [MCP Server Guide](https://github.com/adpaolucci/winctl2rust/wiki/MCP-Server-Guide)
-- [Reports & Forensic Exports](https://github.com/adpaolucci/winctl2rust/wiki/Reports-and-Forensic-Exports)
-- [Validation Rules & Status Codes](https://github.com/adpaolucci/winctl2rust/wiki/Validation-Rules-and-Status-Codes)
-- [Building, Testing & CI/CD](https://github.com/adpaolucci/winctl2rust/wiki/Building-Testing-and-CI-CD)
-- [Security & Stability](https://github.com/adpaolucci/winctl2rust/wiki/Security-and-Stability)
+Browse the full [`winctl2rust` Project Wiki](https://github.com/TitanHold/winctl2rust/wiki):
+- [Architecture](https://github.com/TitanHold/winctl2rust/wiki/Architecture)
+- [Non-Hooking Automation & 22-Tool Matrix](https://github.com/TitanHold/winctl2rust/wiki/Non-Hooking-Automation-and-22-Tool-Matrix)
+- [CLI Reference](https://github.com/TitanHold/winctl2rust/wiki/CLI-Reference)
+- [Dual-GUI Guide (Win32 & Iced)](https://github.com/TitanHold/winctl2rust/wiki/Dual-GUI-Guide)
+- [GUI Framework Decision & Comparison](https://github.com/TitanHold/winctl2rust/wiki/GUI-Framework-Decision-and-Comparison)
+- [MCP Server Guide](https://github.com/TitanHold/winctl2rust/wiki/MCP-Server-Guide)
+- [Reports & Forensic Exports](https://github.com/TitanHold/winctl2rust/wiki/Reports-and-Forensic-Exports)
+- [Validation Rules & Status Codes](https://github.com/TitanHold/winctl2rust/wiki/Validation-Rules-and-Status-Codes)
+- [Building, Testing & CI/CD](https://github.com/TitanHold/winctl2rust/wiki/Building-Testing-and-CI-CD)
+- [Security & Stability](https://github.com/TitanHold/winctl2rust/wiki/Security-and-Stability)
 
 ## License
 
