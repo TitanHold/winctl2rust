@@ -77,6 +77,7 @@ mod com_policy {
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
     use windows::core::{BOOL, HRESULT, IUnknown, IUnknown_Vtbl, PCWSTR};
 
+    // SAFETY: Vtable layout and IID match Windows `CPolicyConfigClient` (`IPolicyConfig`) COM interface.
     #[windows::core::interface("F8679F50-850A-41CF-9C72-430F290290C8")]
     pub unsafe trait IPolicyConfig: IUnknown {
         fn GetMixFormat(&self, device_id: PCWSTR, format: *mut *mut c_void) -> HRESULT;
@@ -116,6 +117,7 @@ mod com_policy {
         fn SetEndpointVisibility(&self, device_id: PCWSTR, visible: BOOL) -> HRESULT;
     }
 
+    // SAFETY: Vtable layout and IID match Windows `CPolicyConfigVistaClient` (`IPolicyConfigVista`) COM interface.
     #[windows::core::interface("568B9108-44BF-40B4-9006-86AFE5B5A620")]
     pub unsafe trait IPolicyConfigVista: IUnknown {
         fn GetMixFormat(&self, device_id: PCWSTR, format: *mut *mut c_void) -> HRESULT;
@@ -142,15 +144,21 @@ mod com_policy {
         fn SetEndpointVisibility(&self, device_id: PCWSTR, visible: BOOL) -> HRESULT;
     }
 
+    // SAFETY: Caller must pass a live `IPolicyConfig` COM reference and NUL-terminated `device_id`.
     pub unsafe fn policy_set_default(policy: &IPolicyConfig, device_id: PCWSTR, role: ERole) -> HRESULT {
+        // SAFETY: Delegates directly to the `IPolicyConfig::SetDefaultEndpoint` vtable slot under caller's safety preconditions.
         unsafe { policy.SetDefaultEndpoint(device_id, role) }
     }
 
+    // SAFETY: Caller must pass a live `IPolicyConfig` COM reference and NUL-terminated `device_id`.
     pub unsafe fn policy_set_visibility(policy: &IPolicyConfig, device_id: PCWSTR, visible: BOOL) -> HRESULT {
+        // SAFETY: Delegates directly to the `IPolicyConfig::SetEndpointVisibility` vtable slot under caller's safety preconditions.
         unsafe { policy.SetEndpointVisibility(device_id, visible) }
     }
 
+    // SAFETY: Caller must pass a live `IPolicyConfigVista` COM reference and NUL-terminated `device_id`.
     pub unsafe fn vista_set_default(policy: &IPolicyConfigVista, device_id: PCWSTR, role: ERole) -> HRESULT {
+        // SAFETY: Delegates directly to the `IPolicyConfigVista::SetDefaultEndpoint` vtable slot under caller's safety preconditions.
         unsafe { policy.SetDefaultEndpoint(device_id, role) }
     }
 }
@@ -172,6 +180,7 @@ struct ComApartmentGuard {
 
 impl ComApartmentGuard {
     fn init() -> WinctlResult<Self> {
+        // SAFETY: Initializes COM multithreaded apartment on the current thread.
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if hr.is_ok() {
             Ok(Self { should_uninit: true })
@@ -186,6 +195,7 @@ impl ComApartmentGuard {
 impl Drop for ComApartmentGuard {
     fn drop(&mut self) {
         if self.should_uninit {
+            // SAFETY: Balanced with a successful `CoInitializeEx` call on the same thread.
             unsafe {
                 CoUninitialize();
             }
@@ -200,6 +210,7 @@ impl OwnedCoTaskPwstr {
         if self.0.is_null() {
             return String::new();
         }
+        // SAFETY: Non-null `PWSTR` returned by CoreAudio COM methods is NUL-terminated UTF-16.
         unsafe { self.0.to_string().unwrap_or_default() }
     }
 }
@@ -207,6 +218,7 @@ impl OwnedCoTaskPwstr {
 impl Drop for OwnedCoTaskPwstr {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // SAFETY: `self.0` was allocated via `CoTaskMemAlloc` by CoreAudio and is freed once on drop.
             unsafe {
                 CoTaskMemFree(Some(self.0.0.cast::<c_void>()));
             }
@@ -218,6 +230,7 @@ struct OwnedPropVariant(PROPVARIANT);
 
 impl Drop for OwnedPropVariant {
     fn drop(&mut self) {
+        // SAFETY: `self.0` was populated by `IPropertyStore::GetValue` and is cleared once on drop.
         unsafe {
             let _ = PropVariantClear(&mut self.0);
         }
@@ -229,6 +242,7 @@ struct OwnedHandle(HANDLE);
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
+            // SAFETY: `self.0` is an owned Win32 kernel handle closed once on drop.
             unsafe {
                 let _ = windows::Win32::Foundation::CloseHandle(self.0);
             }
@@ -241,6 +255,7 @@ struct OwnedHKey(HKEY);
 impl Drop for OwnedHKey {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
+            // SAFETY: `self.0` is an owned registry key handle closed once on drop.
             unsafe {
                 let _ = RegCloseKey(self.0);
             }
@@ -253,6 +268,7 @@ struct OwnedHwnd(HWND);
 impl Drop for OwnedHwnd {
     fn drop(&mut self) {
         if !self.0.0.is_null() {
+            // SAFETY: `self.0` is an owned window created on this thread via `CreateWindowExW`.
             unsafe {
                 let _ = DestroyWindow(self.0);
             }
@@ -273,6 +289,7 @@ impl Drop for RawInputGuard {
                 dwFlags: RIDEV_REMOVE,
                 hwndTarget: HWND::default(),
             };
+            // SAFETY: Unregisters mouse raw-input sink registered on this thread with matching `cbSize`.
             unsafe {
                 let _ = RegisterRawInputDevices(&[dev], size_of::<RAWINPUTDEVICE>() as u32);
             }
@@ -323,13 +340,18 @@ fn erole_from_default(role: DefaultRole) -> ERole {
 }
 
 fn device_friendly_name(device: &IMMDevice) -> String {
-    let Ok(store): windows::core::Result<IPropertyStore> = (unsafe { device.OpenPropertyStore(STGM_READ) }) else {
+    // SAFETY: Opens read-only `IPropertyStore` on valid `IMMDevice`.
+    let store_res: windows::core::Result<IPropertyStore> = unsafe { device.OpenPropertyStore(STGM_READ) };
+    let Ok(store) = store_res else {
         return String::new();
     };
-    let Ok(pv) = (unsafe { store.GetValue(&PKEY_Device_FriendlyName) }) else {
+    // SAFETY: Queries `PKEY_Device_FriendlyName` from valid `IPropertyStore`.
+    let pv_res = unsafe { store.GetValue(&PKEY_Device_FriendlyName) };
+    let Ok(pv) = pv_res else {
         return String::new();
     };
     let owned = OwnedPropVariant(pv);
+    // SAFETY: Inspects `vt` tag first and only reads `pwszVal` when `vt == VT_LPWSTR` and non-null while `owned` is alive.
     unsafe {
         if owned.0.Anonymous.Anonymous.vt == VT_LPWSTR {
             let pw = owned.0.Anonymous.Anonymous.Anonymous.pwszVal;
@@ -354,22 +376,29 @@ fn device_state_from_win32(raw: u32) -> AudioDeviceState {
 }
 
 fn get_default_id(enumerator: &IMMDeviceEnumerator, flow: EDataFlow, role: ERole) -> Option<String> {
+    // SAFETY: Queries default endpoint for `(flow, role)` on valid `IMMDeviceEnumerator`.
     let dev = unsafe { enumerator.GetDefaultAudioEndpoint(flow, role) }.ok()?;
+    // SAFETY: Queries `CoTaskMemAlloc` endpoint ID string wrapped immediately in `OwnedCoTaskPwstr`.
     let pw = unsafe { dev.GetId() }.ok()?;
     Some(OwnedCoTaskPwstr(pw).to_string_lossy())
 }
 
 fn process_name_map() -> HashMap<u32, String> {
     let mut map = HashMap::new();
-    let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+    // SAFETY: Captures Toolhelp32 process snapshot, closed on drop by `OwnedHandle`.
+    let snap_res = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    let Ok(snap) = snap_res else {
         return map;
     };
     let _guard = OwnedHandle(snap);
+    // SAFETY: `PROCESSENTRY32W` is a plain-old-data C struct valid when zeroed with `dwSize` set.
     let mut entry = PROCESSENTRY32W {
         dwSize: size_of::<PROCESSENTRY32W>() as u32,
         ..unsafe { zeroed() }
     };
-    if unsafe { Process32FirstW(snap, &mut entry) }.is_ok() {
+    // SAFETY: `snap` is valid and `entry.dwSize` is initialized.
+    let first_ok = unsafe { Process32FirstW(snap, &mut entry) }.is_ok();
+    if first_ok {
         loop {
             let end = entry
                 .szExeFile
@@ -378,7 +407,9 @@ fn process_name_map() -> HashMap<u32, String> {
                 .unwrap_or(entry.szExeFile.len());
             let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
             map.insert(entry.th32ProcessID, name);
-            if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
+            // SAFETY: Advances enumeration on valid `snap` into initialized `entry`.
+            let next_res = unsafe { Process32NextW(snap, &mut entry) };
+            if next_res.is_err() {
                 break;
             }
         }
@@ -390,13 +421,17 @@ fn resolve_process_name(pid: u32, fallback_map: &HashMap<u32, String>) -> String
     if pid == 0 {
         return "System Idle / Kernel".to_string();
     }
-    if let Ok(proc_handle) = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+    // SAFETY: Opens `pid` with read-only `PROCESS_QUERY_LIMITED_INFORMATION`, closed on drop by `OwnedHandle`.
+    let open_res = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) };
+    if let Ok(proc_handle) = open_res {
         let _guard = OwnedHandle(proc_handle);
         let mut buf = vec![0u16; MAX_PATH as usize * 2];
         let mut size = buf.len() as u32;
-        if unsafe { QueryFullProcessImageNameW(proc_handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut size) }
-            .is_ok()
-        {
+        // SAFETY: `buf` has capacity `size` UTF-16 code units and `proc_handle` is valid.
+        let query_ok =
+            unsafe { QueryFullProcessImageNameW(proc_handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut size) }
+                .is_ok();
+        if query_ok {
             let full = String::from_utf16_lossy(&buf[..size as usize]);
             if let Some(file) = full.rsplit(['\\', '/']).next()
                 && !file.is_empty()
@@ -418,65 +453,86 @@ fn collect_subunits_for_device(
     dir: AudioDirection,
     out: &mut Vec<AudioEndpointItem>,
 ) {
-    let Ok(topo): windows::core::Result<IDeviceTopology> = (unsafe { device.Activate(CLSCTX_ALL, None) }) else {
+    // SAFETY: Activates `IDeviceTopology` COM interface on valid `IMMDevice`.
+    let topo_res: windows::core::Result<IDeviceTopology> = unsafe { device.Activate(CLSCTX_ALL, None) };
+    let Ok(topo) = topo_res else {
         return;
     };
-    let Ok(conn) = (unsafe { topo.GetConnector(0) }) else {
+    // SAFETY: Queries connector 0 on valid `IDeviceTopology`.
+    let conn_res = unsafe { topo.GetConnector(0) };
+    let Ok(conn) = conn_res else {
         return;
     };
-    let Ok(connected) = (unsafe { conn.GetConnectedTo() }) else {
+    // SAFETY: Queries peer hardware connector on valid `IConnector`.
+    let connected_res = unsafe { conn.GetConnectedTo() };
+    let Ok(connected) = connected_res else {
         return;
     };
     let Ok(part) = connected.cast::<IPart>() else {
         return;
     };
-    let Ok(hw_topo) = (unsafe { part.GetTopologyObject() }) else {
+    // SAFETY: Keeps owning hardware `IDeviceTopology` alive during part graph traversal.
+    let hw_topo_res = unsafe { part.GetTopologyObject() };
+    let Ok(hw_topo) = hw_topo_res else {
         return;
     };
 
     let mut visited = std::collections::HashSet::new();
     let mut stack = vec![part];
     while let Some(cur) = stack.pop() {
+        // SAFETY: Queries global ID `PWSTR` on valid `IPart`, freed via `OwnedCoTaskPwstr`.
         let gid = unsafe { cur.GetGlobalId() }
             .map(|pw| OwnedCoTaskPwstr(pw).to_string_lossy())
             .unwrap_or_default();
         if !gid.is_empty() && !visited.insert(gid.clone()) {
             continue;
         }
+        // SAFETY: Queries part type enum on valid `IPart`.
         let ptype = unsafe { cur.GetPartType() }.ok();
         if ptype == Some(PartType(1)) {
+            // SAFETY: Queries part friendly name `PWSTR` on valid `IPart`, freed via `OwnedCoTaskPwstr`.
             let part_name = unsafe { cur.GetName() }
                 .map(|pw| OwnedCoTaskPwstr(pw).to_string_lossy())
                 .unwrap_or_else(|_| "Subunit".to_string());
             let mut vol_ptr: *mut c_void = null_mut();
             let mut muted = false;
             let mut mute_ptr: *mut c_void = null_mut();
-            let has_mute = unsafe { cur.Activate(CLSCTX_ALL.0, &IAudioMute::IID, Some(&mut mute_ptr)) }.is_ok()
-                && !mute_ptr.is_null();
+            // SAFETY: Requests `IAudioMute` interface pointer into `mute_ptr`.
+            let mute_act_ok = unsafe { cur.Activate(CLSCTX_ALL.0, &IAudioMute::IID, Some(&mut mute_ptr)) }.is_ok();
+            let has_mute = mute_act_ok && !mute_ptr.is_null();
             if has_mute {
+                // SAFETY: `mute_ptr` is a freshly AddRef'd `IAudioMute` pointer returned by `IPart::Activate`.
                 let am = unsafe { IAudioMute::from_raw(mute_ptr) };
+                // SAFETY: Reads mute state from valid `IAudioMute`.
                 muted = unsafe { am.GetMute() }.map(|b| b.as_bool()).unwrap_or(false);
             }
-            let has_vol = unsafe { cur.Activate(CLSCTX_ALL.0, &IAudioVolumeLevel::IID, Some(&mut vol_ptr)) }.is_ok()
-                && !vol_ptr.is_null();
+            // SAFETY: Requests `IAudioVolumeLevel` interface pointer into `vol_ptr`.
+            let vol_act_ok = unsafe { cur.Activate(CLSCTX_ALL.0, &IAudioVolumeLevel::IID, Some(&mut vol_ptr)) }.is_ok();
+            let has_vol = vol_act_ok && !vol_ptr.is_null();
             let mut db = 0.0f32;
             let mut min_db = -65.25f32;
             let mut max_db = 0.0f32;
             let mut channels = 0u32;
             let mut ch_vols = Vec::new();
             if has_vol {
+                // SAFETY: `vol_ptr` is a freshly AddRef'd `IAudioVolumeLevel` pointer returned by `IPart::Activate`.
                 let avl = unsafe { IAudioVolumeLevel::from_raw(vol_ptr) };
                 let pcd: IPerChannelDbLevel = avl.into();
+                // SAFETY: Queries channel count on valid `IPerChannelDbLevel`.
                 channels = unsafe { pcd.GetChannelCount() }.unwrap_or(0);
                 for ch in 0..channels {
                     let mut cmin = 0.0f32;
                     let mut cmax = 0.0f32;
                     let mut cstep = 0.0f32;
-                    if unsafe { pcd.GetLevelRange(ch, &mut cmin, &mut cmax, &mut cstep) }.is_ok() {
+                    // SAFETY: Queries dB level range for channel `ch` into stack out-pointers.
+                    let range_ok = unsafe { pcd.GetLevelRange(ch, &mut cmin, &mut cmax, &mut cstep) }.is_ok();
+                    if range_ok {
                         min_db = cmin;
                         max_db = cmax;
                     }
-                    if let Ok(lvl) = unsafe { pcd.GetLevel(ch) } {
+                    // SAFETY: Queries current dB level for channel `ch`.
+                    let lvl_res = unsafe { pcd.GetLevel(ch) };
+                    if let Ok(lvl) = lvl_res {
                         if ch == 0 {
                             db = lvl;
                         }
@@ -520,13 +576,18 @@ fn collect_subunits_for_device(
             }
         }
         let next_list = match dir {
+            // SAFETY: Enumerates incoming connected parts on valid `IPart`.
             AudioDirection::Render => unsafe { cur.EnumPartsIncoming() },
+            // SAFETY: Enumerates outgoing connected parts on valid `IPart`.
             _ => unsafe { cur.EnumPartsOutgoing() },
         };
         if let Ok(list) = next_list {
+            // SAFETY: Queries part count on valid `IPartsList`.
             let count = unsafe { list.GetCount() }.unwrap_or(0);
             for i in 0..count {
-                if let Ok(child) = unsafe { list.GetPart(i) } {
+                // SAFETY: `i < count` on valid `IPartsList`.
+                let child_res = unsafe { list.GetPart(i) };
+                if let Ok(child) = child_res {
                     stack.push(child);
                 }
             }
@@ -537,6 +598,7 @@ fn collect_subunits_for_device(
 
 fn find_device_by_id(enumerator: &IMMDeviceEnumerator, dev_id: &str) -> WinctlResult<IMMDevice> {
     let h = HSTRING::from(dev_id);
+    // SAFETY: Looks up endpoint `IMMDevice` by valid UTF-16 `HSTRING` ID.
     unsafe { enumerator.GetDevice(&h) }.map_err(|e| map_win32_err(e, "IMMDeviceEnumerator::GetDevice"))
 }
 
@@ -564,6 +626,7 @@ fn extract_session_inst_id(item_id: &str) -> Option<&str> {
 impl AudioBackend for Win32AudioBackend {
     fn list_audio_items(&self) -> WinctlResult<Vec<AudioEndpointItem>> {
         let _com = ComApartmentGuard::init()?;
+        // SAFETY: COM is initialized via `_com`; instantiates `MMDeviceEnumerator`.
         let enumerator: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
             .map_err(|e| map_win32_err(e, "CoCreateInstance(MMDeviceEnumerator)"))?;
 
@@ -597,25 +660,31 @@ impl AudioBackend for Win32AudioBackend {
             (eRender, AudioDirection::Render, &def_render),
             (eCapture, AudioDirection::Capture, &def_capture),
         ] {
-            let collection: IMMDeviceCollection =
-                match unsafe { enumerator.EnumAudioEndpoints(flow, DEVICE_STATE(DEVICE_STATEMASK_ALL)) } {
-                    Ok(c) => c,
-                    Err(e) => {
-                        let mapped = map_win32_err(e, "EnumAudioEndpoints");
-                        if matches!(mapped, WinctlError::HardwareUnavailable(_)) {
-                            continue;
-                        }
-                        return Err(mapped);
+            // SAFETY: Enumerates all audio endpoints for `flow` on valid `IMMDeviceEnumerator`.
+            let enum_res = unsafe { enumerator.EnumAudioEndpoints(flow, DEVICE_STATE(DEVICE_STATEMASK_ALL)) };
+            let collection: IMMDeviceCollection = match enum_res {
+                Ok(c) => c,
+                Err(e) => {
+                    let mapped = map_win32_err(e, "EnumAudioEndpoints");
+                    if matches!(mapped, WinctlError::HardwareUnavailable(_)) {
+                        continue;
                     }
-                };
+                    return Err(mapped);
+                }
+            };
+            // SAFETY: Queries endpoint count on valid `IMMDeviceCollection`.
             let count = unsafe { collection.GetCount() }.unwrap_or(0);
             for idx in 0..count {
-                let Ok(device) = (unsafe { collection.Item(idx) }) else {
+                // SAFETY: `idx < count` on valid `IMMDeviceCollection`.
+                let dev_res = unsafe { collection.Item(idx) };
+                let Ok(device) = dev_res else {
                     continue;
                 };
+                // SAFETY: Queries `CoTaskMemAlloc` endpoint ID string wrapped in `OwnedCoTaskPwstr`.
                 let dev_id = unsafe { device.GetId() }
                     .map(|pw| OwnedCoTaskPwstr(pw).to_string_lossy())
                     .unwrap_or_default();
+                // SAFETY: Queries endpoint state flags on valid `IMMDevice`.
                 let raw_state = unsafe { device.GetState() }.unwrap_or(DEVICE_STATE_ACTIVE);
                 let state = device_state_from_win32(raw_state.0);
                 let friendly = device_friendly_name(&device);
@@ -635,22 +704,35 @@ impl AudioBackend for Win32AudioBackend {
                 let mut max_db = 0.0f32;
                 let mut channels = 0u32;
                 let mut ch_vols = Vec::new();
-                if let Ok(ep_vol) = unsafe { device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) } {
+                // SAFETY: Activates `IAudioEndpointVolume` on valid `IMMDevice`.
+                let ep_vol_res = unsafe { device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) };
+                if let Ok(ep_vol) = ep_vol_res {
+                    // SAFETY: Read-only volume/mute/channel queries on valid `IAudioEndpointVolume`.
                     muted = unsafe { ep_vol.GetMute() }.map(|b| b.as_bool()).unwrap_or(false);
+                    // SAFETY: Queries master scalar volume `[0.0, 1.0]`.
                     vol_pct = unsafe { ep_vol.GetMasterVolumeLevelScalar() }
                         .map(|s| (s * 100.0 * 100.0).round() / 100.0)
                         .unwrap_or(0.0);
+                    // SAFETY: Queries master dB volume.
                     vol_db = unsafe { ep_vol.GetMasterVolumeLevel() }.unwrap_or(0.0);
                     let mut step_db = 0.0f32;
+                    // SAFETY: Queries volume dB range into stack `f32` out-pointers.
                     let _ = unsafe { ep_vol.GetVolumeRange(&mut min_db, &mut max_db, &mut step_db) };
+                    // SAFETY: Queries endpoint channel count.
                     channels = unsafe { ep_vol.GetChannelCount() }.unwrap_or(0);
                     for ch in 0..channels {
+                        // SAFETY: `ch < channels` on valid `IAudioEndpointVolume`.
                         let ch_s = unsafe { ep_vol.GetChannelVolumeLevelScalar(ch) }.unwrap_or(vol_pct / 100.0);
                         ch_vols.push((ch_s * 100.0 * 100.0).round() / 100.0);
                     }
                 }
-                let peak = unsafe { device.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None) }
-                    .and_then(|m| unsafe { m.GetPeakValue() })
+                // SAFETY: Activates `IAudioMeterInformation` on valid `IMMDevice` and queries current peak level.
+                let meter_res = unsafe { device.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None) };
+                let peak = meter_res
+                    .and_then(|m| {
+                        // SAFETY: Queries instantaneous peak meter value on valid `IAudioMeterInformation`.
+                        unsafe { m.GetPeakValue() }
+                    })
                     .unwrap_or(0.0);
 
                 out.push(AudioEndpointItem {
@@ -678,68 +760,81 @@ impl AudioBackend for Win32AudioBackend {
                 if state == AudioDeviceState::Active {
                     collect_subunits_for_device(&device, &dev_id, &name, dir, &mut out);
 
-                    if let Ok(sess_mgr) = unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) }
-                        && let Ok(sess_enum) = unsafe { sess_mgr.GetSessionEnumerator() }
-                    {
-                        let scount = unsafe { sess_enum.GetCount() }.unwrap_or(0);
-                        for sidx in 0..scount {
-                            let Ok(ctrl) = (unsafe { sess_enum.GetSession(sidx) }) else {
-                                continue;
-                            };
-                            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
-                                continue;
-                            };
-                            let pid = unsafe { ctrl2.GetProcessId() }.unwrap_or(0);
-                            let proc_name = resolve_process_name(pid, &proc_names);
-                            let disp_name = unsafe { ctrl.GetDisplayName() }
-                                .map(|pw| OwnedCoTaskPwstr(pw).to_string_lossy())
-                                .unwrap_or_default();
-                            let sstate = unsafe { ctrl.GetState() }.ok();
-                            let is_active = sstate == Some(AudioSessionStateActive);
-                            let (s_pct, s_mute) = if let Ok(sav) = ctrl.cast::<ISimpleAudioVolume>() {
-                                let v = unsafe { sav.GetMasterVolume() }.unwrap_or(1.0);
-                                let m = unsafe { sav.GetMute() }.map(|b| b.as_bool()).unwrap_or(false);
-                                ((v * 100.0 * 100.0).round() / 100.0, m)
-                            } else {
-                                (100.0, false)
-                            };
-                            let inst_id = unsafe { ctrl2.GetSessionInstanceIdentifier() }
-                                .map(|pw| OwnedCoTaskPwstr(pw).to_string_lossy())
-                                .unwrap_or_else(|_| format!("{pid}_{sidx}"));
-                            let friendly_sess = if disp_name.is_empty() || disp_name.starts_with('@') {
-                                proc_name.clone()
-                            } else {
-                                disp_name
-                            };
-                            out.push(AudioEndpointItem {
-                                item_id: format!("session:{dev_id}|{pid}|{inst_id}"),
-                                name: friendly_sess,
-                                kind: AudioItemKind::Application,
-                                direction: dir,
-                                device_name: name.clone(),
-                                device_id: dev_id.clone(),
-                                default_roles: Vec::new(),
-                                muted: s_mute,
-                                volume_percent: s_pct,
-                                volume_db: if s_pct <= 0.01 {
-                                    -96.0
+                    // SAFETY: Activates `IAudioSessionManager2` on active `IMMDevice`.
+                    let sess_mgr_res = unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) };
+                    if let Ok(sess_mgr) = sess_mgr_res {
+                        // SAFETY: Obtains session enumerator from valid `IAudioSessionManager2`.
+                        let sess_enum_res = unsafe { sess_mgr.GetSessionEnumerator() };
+                        if let Ok(sess_enum) = sess_enum_res {
+                            // SAFETY: Queries audio session count on valid `IAudioSessionEnumerator`.
+                            let scount = unsafe { sess_enum.GetCount() }.unwrap_or(0);
+                            for sidx in 0..scount {
+                                // SAFETY: `sidx < scount` on valid `IAudioSessionEnumerator`.
+                                let ctrl_res = unsafe { sess_enum.GetSession(sidx) };
+                                let Ok(ctrl) = ctrl_res else {
+                                    continue;
+                                };
+                                let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+                                    continue;
+                                };
+                                // SAFETY: Queries owning PID from valid `IAudioSessionControl2`.
+                                let pid = unsafe { ctrl2.GetProcessId() }.unwrap_or(0);
+                                let proc_name = resolve_process_name(pid, &proc_names);
+                                // SAFETY: Queries session display name `PWSTR`, freed via `OwnedCoTaskPwstr`.
+                                let disp_name = unsafe { ctrl.GetDisplayName() }
+                                    .map(|pw| OwnedCoTaskPwstr(pw).to_string_lossy())
+                                    .unwrap_or_default();
+                                // SAFETY: Queries audio session state enum.
+                                let sstate = unsafe { ctrl.GetState() }.ok();
+                                let is_active = sstate == Some(AudioSessionStateActive);
+                                let (s_pct, s_mute) = if let Ok(sav) = ctrl.cast::<ISimpleAudioVolume>() {
+                                    // SAFETY: Queries session master volume scalar on valid `ISimpleAudioVolume`.
+                                    let v = unsafe { sav.GetMasterVolume() }.unwrap_or(1.0);
+                                    // SAFETY: Queries session mute flag on valid `ISimpleAudioVolume`.
+                                    let m = unsafe { sav.GetMute() }.map(|b| b.as_bool()).unwrap_or(false);
+                                    ((v * 100.0 * 100.0).round() / 100.0, m)
                                 } else {
-                                    20.0 * (s_pct / 100.0).log10()
-                                },
-                                min_db: -96.0,
-                                max_db: 0.0,
-                                channels: 2,
-                                channel_volumes: vec![s_pct, s_pct],
-                                peak_level: 0.0,
-                                pid: Some(pid),
-                                process_name: Some(proc_name.clone()),
-                                state: if is_active {
-                                    AudioDeviceState::Active
+                                    (100.0, false)
+                                };
+                                // SAFETY: Queries session instance identifier `PWSTR`, freed via `OwnedCoTaskPwstr`.
+                                let inst_id = unsafe { ctrl2.GetSessionInstanceIdentifier() }
+                                    .map(|pw| OwnedCoTaskPwstr(pw).to_string_lossy())
+                                    .unwrap_or_else(|_| format!("{pid}_{sidx}"));
+                                let friendly_sess = if disp_name.is_empty() || disp_name.starts_with('@') {
+                                    proc_name.clone()
                                 } else {
-                                    AudioDeviceState::Inactive
-                                },
-                                command_line_id: proc_name,
-                            });
+                                    disp_name
+                                };
+                                out.push(AudioEndpointItem {
+                                    item_id: format!("session:{dev_id}|{pid}|{inst_id}"),
+                                    name: friendly_sess,
+                                    kind: AudioItemKind::Application,
+                                    direction: dir,
+                                    device_name: name.clone(),
+                                    device_id: dev_id.clone(),
+                                    default_roles: Vec::new(),
+                                    muted: s_mute,
+                                    volume_percent: s_pct,
+                                    volume_db: if s_pct <= 0.01 {
+                                        -96.0
+                                    } else {
+                                        20.0 * (s_pct / 100.0).log10()
+                                    },
+                                    min_db: -96.0,
+                                    max_db: 0.0,
+                                    channels: 2,
+                                    channel_volumes: vec![s_pct, s_pct],
+                                    peak_level: 0.0,
+                                    pid: Some(pid),
+                                    process_name: Some(proc_name.clone()),
+                                    state: if is_active {
+                                        AudioDeviceState::Active
+                                    } else {
+                                        AudioDeviceState::Inactive
+                                    },
+                                    command_line_id: proc_name,
+                                });
+                            }
                         }
                     }
                 }
@@ -755,17 +850,22 @@ impl AudioBackend for Win32AudioBackend {
         let item = resolve_audio_target(&items, target_id)?.clone();
         let clamped = scalar.clamp(0.0, 1.0);
 
+        // SAFETY: COM is initialized via `_com`; instantiates `MMDeviceEnumerator`.
         let enumerator: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
             .map_err(|e| map_win32_err(e, "CoCreateInstance(MMDeviceEnumerator)"))?;
         let device = find_device_by_id(&enumerator, &item.device_id)?;
 
         match item.kind {
             AudioItemKind::Device => {
+                // SAFETY: Activates `IAudioEndpointVolume` on valid `IMMDevice`.
                 let ep: IAudioEndpointVolume = unsafe { device.Activate(CLSCTX_ALL, None) }
                     .map_err(|e| map_win32_err(e, "Activate(IAudioEndpointVolume)"))?;
+                // SAFETY: Sets clamped master volume scalar `[0.0, 1.0]` with null event-context pointer.
                 unsafe { ep.SetMasterVolumeLevelScalar(clamped, std::ptr::null()) }
                     .map_err(|e| map_win32_err(e, "SetMasterVolumeLevelScalar"))?;
+                // SAFETY: Queries updated master volume dB level.
                 let new_db = unsafe { ep.GetMasterVolumeLevel() }.unwrap_or(item.volume_db);
+                // SAFETY: Queries current mute flag.
                 let muted = unsafe { ep.GetMute() }.map(|b| b.as_bool()).unwrap_or(item.muted);
                 Ok(AudioStateSnapshot {
                     item_id: item.item_id,
@@ -779,33 +879,45 @@ impl AudioBackend for Win32AudioBackend {
             AudioItemKind::Application => {
                 let target_pid = item.pid.unwrap_or(0);
                 let target_inst = extract_session_inst_id(&item.item_id);
+                // SAFETY: Activates `IAudioSessionManager2` on valid `IMMDevice`.
                 let sess_mgr: IAudioSessionManager2 = unsafe { device.Activate(CLSCTX_ALL, None) }
                     .map_err(|e| map_win32_err(e, "Activate(IAudioSessionManager2)"))?;
+                // SAFETY: Queries session enumerator on valid `IAudioSessionManager2`.
                 let sess_enum =
                     unsafe { sess_mgr.GetSessionEnumerator() }.map_err(|e| map_win32_err(e, "GetSessionEnumerator"))?;
+                // SAFETY: Queries session count on valid `IAudioSessionEnumerator`.
                 let count = unsafe { sess_enum.GetCount() }.unwrap_or(0);
                 let mut fallback_sav: Option<ISimpleAudioVolume> = None;
                 for idx in 0..count {
-                    if let Ok(ctrl) = unsafe { sess_enum.GetSession(idx) }
+                    // SAFETY: `idx < count` on valid `IAudioSessionEnumerator`.
+                    let ctrl_res = unsafe { sess_enum.GetSession(idx) };
+                    if let Ok(ctrl) = ctrl_res
                         && let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>()
-                        && unsafe { ctrl2.GetProcessId() }.unwrap_or(u32::MAX) == target_pid
-                        && let Ok(sav) = ctrl.cast::<ISimpleAudioVolume>()
                     {
-                        let inst = unsafe { ctrl2.GetSessionInstanceIdentifier() }
-                            .map(|pw| OwnedCoTaskPwstr(pw).to_string_lossy())
-                            .ok();
-                        if target_inst.is_some() && inst.as_deref() == target_inst {
-                            fallback_sav = Some(sav);
-                            break;
-                        }
-                        if fallback_sav.is_none() {
-                            fallback_sav = Some(sav);
+                        // SAFETY: Queries process ID for session `ctrl2`.
+                        let sess_pid = unsafe { ctrl2.GetProcessId() }.unwrap_or(u32::MAX);
+                        if sess_pid == target_pid
+                            && let Ok(sav) = ctrl.cast::<ISimpleAudioVolume>()
+                        {
+                            // SAFETY: Queries session instance ID `PWSTR`, freed via `OwnedCoTaskPwstr`.
+                            let inst = unsafe { ctrl2.GetSessionInstanceIdentifier() }
+                                .map(|pw| OwnedCoTaskPwstr(pw).to_string_lossy())
+                                .ok();
+                            if target_inst.is_some() && inst.as_deref() == target_inst {
+                                fallback_sav = Some(sav);
+                                break;
+                            }
+                            if fallback_sav.is_none() {
+                                fallback_sav = Some(sav);
+                            }
                         }
                     }
                 }
                 if let Some(sav) = fallback_sav {
+                    // SAFETY: Sets clamped session master volume `[0.0, 1.0]` with null event-context pointer.
                     unsafe { sav.SetMasterVolume(clamped, std::ptr::null()) }
                         .map_err(|e| map_win32_err(e, "ISimpleAudioVolume::SetMasterVolume"))?;
+                    // SAFETY: Queries current session mute flag.
                     let muted = unsafe { sav.GetMute() }.map(|b| b.as_bool()).unwrap_or(item.muted);
                     return Ok(AudioStateSnapshot {
                         item_id: item.item_id,
@@ -849,6 +961,7 @@ impl AudioBackend for Win32AudioBackend {
         let _com = ComApartmentGuard::init()?;
         let items = self.list_audio_items()?;
         let item = resolve_audio_target(&items, target_id)?.clone();
+        // SAFETY: COM is initialized via `_com`; instantiates `MMDeviceEnumerator`.
         let enumerator: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
             .map_err(|e| map_win32_err(e, "CoCreateInstance(MMDeviceEnumerator)"))?;
         let device = find_device_by_id(&enumerator, &item.device_id)?;
@@ -860,52 +973,71 @@ impl AudioBackend for Win32AudioBackend {
 
         match item.kind {
             AudioItemKind::Device => {
+                // SAFETY: Activates `IAudioEndpointVolume` on valid `IMMDevice`.
                 let ep: IAudioEndpointVolume = unsafe { device.Activate(CLSCTX_ALL, None) }
                     .map_err(|e| map_win32_err(e, "Activate(IAudioEndpointVolume)"))?;
+                // SAFETY: Queries endpoint channel count so updates stay within `0..dev_channels`.
                 let dev_channels = unsafe { ep.GetChannelCount() }.unwrap_or(0);
                 for (idx, &scalar) in channels.iter().take(dev_channels as usize).enumerate() {
+                    // SAFETY: `idx < dev_channels` and scalar is clamped to `[0.0, 1.0]`.
                     unsafe { ep.SetChannelVolumeLevelScalar(idx as u32, scalar.clamp(0.0, 1.0), std::ptr::null()) }
                         .map_err(|e| map_win32_err(e, "SetChannelVolumeLevelScalar"))?;
                 }
+                // SAFETY: Queries updated master volume dB level.
+                let volume_db = unsafe { ep.GetMasterVolumeLevel() }.unwrap_or(item.volume_db);
+                // SAFETY: Queries current mute flag.
+                let muted = unsafe { ep.GetMute() }.map(|b| b.as_bool()).unwrap_or(item.muted);
                 Ok(AudioStateSnapshot {
                     item_id: item.item_id,
                     name: item.name,
                     volume_percent: avg,
-                    volume_db: unsafe { ep.GetMasterVolumeLevel() }.unwrap_or(item.volume_db),
-                    muted: unsafe { ep.GetMute() }.map(|b| b.as_bool()).unwrap_or(item.muted),
+                    volume_db,
+                    muted,
                     channel_volumes: pcts,
                 })
             }
             AudioItemKind::Application => {
                 let target_pid = item.pid.unwrap_or(0);
                 let target_inst = extract_session_inst_id(&item.item_id);
+                // SAFETY: Activates `IAudioSessionManager2` on valid `IMMDevice`.
                 let sess_mgr: IAudioSessionManager2 = unsafe { device.Activate(CLSCTX_ALL, None) }
                     .map_err(|e| map_win32_err(e, "Activate(IAudioSessionManager2)"))?;
+                // SAFETY: Queries session enumerator on valid `IAudioSessionManager2`.
                 let sess_enum =
                     unsafe { sess_mgr.GetSessionEnumerator() }.map_err(|e| map_win32_err(e, "GetSessionEnumerator"))?;
+                // SAFETY: Queries session count on valid `IAudioSessionEnumerator`.
                 let count = unsafe { sess_enum.GetCount() }.unwrap_or(0);
                 let mut fallback_cav: Option<IChannelAudioVolume> = None;
                 for idx in 0..count {
-                    if let Ok(ctrl) = unsafe { sess_enum.GetSession(idx) }
+                    // SAFETY: `idx < count` on valid `IAudioSessionEnumerator`.
+                    let ctrl_res = unsafe { sess_enum.GetSession(idx) };
+                    if let Ok(ctrl) = ctrl_res
                         && let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>()
-                        && unsafe { ctrl2.GetProcessId() }.unwrap_or(u32::MAX) == target_pid
-                        && let Ok(cav) = ctrl.cast::<IChannelAudioVolume>()
                     {
-                        let inst = unsafe { ctrl2.GetSessionInstanceIdentifier() }
-                            .map(|pw| OwnedCoTaskPwstr(pw).to_string_lossy())
-                            .ok();
-                        if target_inst.is_some() && inst.as_deref() == target_inst {
-                            fallback_cav = Some(cav);
-                            break;
-                        }
-                        if fallback_cav.is_none() {
-                            fallback_cav = Some(cav);
+                        // SAFETY: Queries process ID for session `ctrl2`.
+                        let sess_pid = unsafe { ctrl2.GetProcessId() }.unwrap_or(u32::MAX);
+                        if sess_pid == target_pid
+                            && let Ok(cav) = ctrl.cast::<IChannelAudioVolume>()
+                        {
+                            // SAFETY: Queries session instance ID `PWSTR`, freed via `OwnedCoTaskPwstr`.
+                            let inst = unsafe { ctrl2.GetSessionInstanceIdentifier() }
+                                .map(|pw| OwnedCoTaskPwstr(pw).to_string_lossy())
+                                .ok();
+                            if target_inst.is_some() && inst.as_deref() == target_inst {
+                                fallback_cav = Some(cav);
+                                break;
+                            }
+                            if fallback_cav.is_none() {
+                                fallback_cav = Some(cav);
+                            }
                         }
                     }
                 }
                 if let Some(cav) = fallback_cav {
+                    // SAFETY: Queries channel count on valid `IChannelAudioVolume`.
                     let ch_count = unsafe { cav.GetChannelCount() }.unwrap_or(0);
                     for (idx, &scalar) in channels.iter().take(ch_count as usize).enumerate() {
+                        // SAFETY: `idx < ch_count` and scalar is clamped to `[0.0, 1.0]`.
                         unsafe { cav.SetChannelVolume(idx as u32, scalar.clamp(0.0, 1.0), std::ptr::null()) }
                             .map_err(|e| map_win32_err(e, "IChannelAudioVolume::SetChannelVolume"))?;
                     }
@@ -924,9 +1056,12 @@ impl AudioBackend for Win32AudioBackend {
             }
             AudioItemKind::Subunit => {
                 let (_, sub_gid) = extract_device_and_sub_from_item_id(&item.item_id);
+                // SAFETY: Activates `IDeviceTopology` on valid `IMMDevice`.
                 let topo: IDeviceTopology = unsafe { device.Activate(CLSCTX_ALL, None) }
                     .map_err(|e| map_win32_err(e, "Activate(IDeviceTopology)"))?;
+                // SAFETY: Queries connector 0 on valid `IDeviceTopology`.
                 let conn = unsafe { topo.GetConnector(0) }.map_err(|e| map_win32_err(e, "GetConnector"))?;
+                // SAFETY: Queries connected peer `IConnector`.
                 let connected = unsafe { conn.GetConnectedTo() }.map_err(|e| map_win32_err(e, "GetConnectedTo"))?;
                 let start = connected.cast::<IPart>().map_err(|e| map_win32_err(e, "cast<IPart>"))?;
                 let part = find_part_by_gid(start, sub_gid.unwrap_or_default()).ok_or_else(|| {
@@ -936,13 +1071,17 @@ impl AudioBackend for Win32AudioBackend {
                     ))
                 })?;
                 let mut ptr: *mut c_void = null_mut();
+                // SAFETY: Activates `IAudioVolumeLevel` on valid `IPart` into `ptr`.
                 unsafe { part.Activate(CLSCTX_ALL.0, &IAudioVolumeLevel::IID, Some(&mut ptr)) }
                     .map_err(|e| map_win32_err(e, "IPart::Activate(IAudioVolumeLevel)"))?;
+                // SAFETY: `ptr` is a valid non-null AddRef'd `IAudioVolumeLevel` pointer returned by `Activate`.
                 let avl = unsafe { IAudioVolumeLevel::from_raw(ptr) };
                 let pcd: IPerChannelDbLevel = avl.into();
+                // SAFETY: Queries channel count on valid `IPerChannelDbLevel`.
                 let ch_count = unsafe { pcd.GetChannelCount() }.unwrap_or(0);
                 for (idx, &scalar) in channels.iter().take(ch_count as usize).enumerate() {
                     let db = item.min_db + scalar.clamp(0.0, 1.0) * (item.max_db - item.min_db);
+                    // SAFETY: `idx < ch_count` on valid `IPerChannelDbLevel`.
                     unsafe { pcd.SetLevel(idx as u32, db, None) }
                         .map_err(|e| map_win32_err(e, "IPerChannelDbLevel::SetLevel"))?;
                 }
@@ -962,23 +1101,29 @@ impl AudioBackend for Win32AudioBackend {
         let _com = ComApartmentGuard::init()?;
         let items = self.list_audio_items()?;
         let item = resolve_audio_target(&items, target_id)?.clone();
+        // SAFETY: COM is initialized via `_com`; instantiates `MMDeviceEnumerator`.
         let enumerator: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
             .map_err(|e| map_win32_err(e, "CoCreateInstance(MMDeviceEnumerator)"))?;
         let device = find_device_by_id(&enumerator, &item.device_id)?;
         match item.kind {
             AudioItemKind::Device => {
+                // SAFETY: Activates `IAudioEndpointVolume` on valid `IMMDevice`.
                 let ep: IAudioEndpointVolume = unsafe { device.Activate(CLSCTX_ALL, None) }
                     .map_err(|e| map_win32_err(e, "Activate(IAudioEndpointVolume)"))?;
                 let clamped = db.clamp(item.min_db, item.max_db);
+                // SAFETY: Sets clamped dB volume level on valid `IAudioEndpointVolume`.
                 unsafe { ep.SetMasterVolumeLevel(clamped, std::ptr::null()) }
                     .map_err(|e| map_win32_err(e, "SetMasterVolumeLevel"))?;
+                // SAFETY: Queries updated master scalar volume.
                 let scalar = unsafe { ep.GetMasterVolumeLevelScalar() }.unwrap_or(0.0);
+                // SAFETY: Queries current mute flag.
+                let muted = unsafe { ep.GetMute() }.map(|b| b.as_bool()).unwrap_or(item.muted);
                 Ok(AudioStateSnapshot {
                     item_id: item.item_id,
                     name: item.name,
                     volume_percent: (scalar * 100.0 * 100.0).round() / 100.0,
                     volume_db: clamped,
-                    muted: unsafe { ep.GetMute() }.map(|b| b.as_bool()).unwrap_or(item.muted),
+                    muted,
                     channel_volumes: vec![(scalar * 100.0 * 100.0).round() / 100.0; item.channels.max(1) as usize],
                 })
             }
@@ -1011,21 +1156,27 @@ impl AudioBackend for Win32AudioBackend {
         let _com = ComApartmentGuard::init()?;
         let items = self.list_audio_items()?;
         let item = resolve_audio_target(&items, target_id)?.clone();
+        // SAFETY: COM is initialized via `_com`; instantiates `MMDeviceEnumerator`.
         let enumerator: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
             .map_err(|e| map_win32_err(e, "CoCreateInstance(MMDeviceEnumerator)"))?;
         let device = find_device_by_id(&enumerator, &item.device_id)?;
 
         match item.kind {
             AudioItemKind::Device => {
+                // SAFETY: Activates `IAudioEndpointVolume` on valid `IMMDevice`.
                 let ep: IAudioEndpointVolume = unsafe { device.Activate(CLSCTX_ALL, None) }
                     .map_err(|e| map_win32_err(e, "Activate(IAudioEndpointVolume)"))?;
                 let target_mute = match mode {
                     MuteAction::Mute => true,
                     MuteAction::Unmute => false,
-                    MuteAction::Toggle => !unsafe { ep.GetMute() }
-                        .map_err(|e| map_win32_err(e, "GetMute"))?
-                        .as_bool(),
+                    MuteAction::Toggle => {
+                        // SAFETY: Queries current mute flag on valid `IAudioEndpointVolume`.
+                        !unsafe { ep.GetMute() }
+                            .map_err(|e| map_win32_err(e, "GetMute"))?
+                            .as_bool()
+                    }
                 };
+                // SAFETY: Updates mute state on valid `IAudioEndpointVolume` with null event-context pointer.
                 unsafe { ep.SetMute(target_mute, std::ptr::null()) }.map_err(|e| map_win32_err(e, "SetMute"))?;
                 Ok(AudioStateSnapshot {
                     item_id: item.item_id,
@@ -1039,27 +1190,37 @@ impl AudioBackend for Win32AudioBackend {
             AudioItemKind::Application => {
                 let target_pid = item.pid.unwrap_or(0);
                 let target_inst = extract_session_inst_id(&item.item_id);
+                // SAFETY: Activates `IAudioSessionManager2` on valid `IMMDevice`.
                 let sess_mgr: IAudioSessionManager2 = unsafe { device.Activate(CLSCTX_ALL, None) }
                     .map_err(|e| map_win32_err(e, "Activate(IAudioSessionManager2)"))?;
+                // SAFETY: Queries session enumerator on valid `IAudioSessionManager2`.
                 let sess_enum =
                     unsafe { sess_mgr.GetSessionEnumerator() }.map_err(|e| map_win32_err(e, "GetSessionEnumerator"))?;
+                // SAFETY: Queries session count on valid `IAudioSessionEnumerator`.
                 let count = unsafe { sess_enum.GetCount() }.unwrap_or(0);
                 let mut fallback_sav: Option<ISimpleAudioVolume> = None;
                 for idx in 0..count {
-                    if let Ok(ctrl) = unsafe { sess_enum.GetSession(idx) }
+                    // SAFETY: `idx < count` on valid `IAudioSessionEnumerator`.
+                    let ctrl_res = unsafe { sess_enum.GetSession(idx) };
+                    if let Ok(ctrl) = ctrl_res
                         && let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>()
-                        && unsafe { ctrl2.GetProcessId() }.unwrap_or(u32::MAX) == target_pid
-                        && let Ok(sav) = ctrl.cast::<ISimpleAudioVolume>()
                     {
-                        let inst = unsafe { ctrl2.GetSessionInstanceIdentifier() }
-                            .map(|pw| OwnedCoTaskPwstr(pw).to_string_lossy())
-                            .ok();
-                        if target_inst.is_some() && inst.as_deref() == target_inst {
-                            fallback_sav = Some(sav);
-                            break;
-                        }
-                        if fallback_sav.is_none() {
-                            fallback_sav = Some(sav);
+                        // SAFETY: Queries process ID for session `ctrl2`.
+                        let sess_pid = unsafe { ctrl2.GetProcessId() }.unwrap_or(u32::MAX);
+                        if sess_pid == target_pid
+                            && let Ok(sav) = ctrl.cast::<ISimpleAudioVolume>()
+                        {
+                            // SAFETY: Queries session instance ID `PWSTR`, freed via `OwnedCoTaskPwstr`.
+                            let inst = unsafe { ctrl2.GetSessionInstanceIdentifier() }
+                                .map(|pw| OwnedCoTaskPwstr(pw).to_string_lossy())
+                                .ok();
+                            if target_inst.is_some() && inst.as_deref() == target_inst {
+                                fallback_sav = Some(sav);
+                                break;
+                            }
+                            if fallback_sav.is_none() {
+                                fallback_sav = Some(sav);
+                            }
                         }
                     }
                 }
@@ -1067,10 +1228,14 @@ impl AudioBackend for Win32AudioBackend {
                     let target_mute = match mode {
                         MuteAction::Mute => true,
                         MuteAction::Unmute => false,
-                        MuteAction::Toggle => !unsafe { sav.GetMute() }
-                            .map_err(|e| map_win32_err(e, "ISimpleAudioVolume::GetMute"))?
-                            .as_bool(),
+                        MuteAction::Toggle => {
+                            // SAFETY: Queries current session mute flag on valid `ISimpleAudioVolume`.
+                            !unsafe { sav.GetMute() }
+                                .map_err(|e| map_win32_err(e, "ISimpleAudioVolume::GetMute"))?
+                                .as_bool()
+                        }
                     };
+                    // SAFETY: Sets session mute flag on valid `ISimpleAudioVolume` with null event-context pointer.
                     unsafe { sav.SetMute(target_mute, std::ptr::null()) }
                         .map_err(|e| map_win32_err(e, "ISimpleAudioVolume::SetMute"))?;
                     return Ok(AudioStateSnapshot {
@@ -1107,10 +1272,12 @@ impl AudioBackend for Win32AudioBackend {
         let item = resolve_audio_target(&items, device_id)?;
         let dev_h = HSTRING::from(item.device_id.as_str());
 
+        // SAFETY: COM is initialized via `_com`; attempts to instantiate `CPolicyConfigClient`.
         let pc: Result<IPolicyConfig, _> = unsafe { CoCreateInstance(&CLSID_CPOLICY_CONFIG_CLIENT, None, CLSCTX_ALL) };
         match pc {
             Ok(policy) => {
                 for &role in roles {
+                    // SAFETY: `policy` is a live `IPolicyConfig` COM reference and `dev_h` is NUL-terminated UTF-16.
                     let hr = unsafe { policy_set_default(&policy, PCWSTR(dev_h.as_ptr()), erole_from_default(role)) };
                     hr.ok()
                         .map_err(|e| map_win32_err(e, "IPolicyConfig::SetDefaultEndpoint"))?;
@@ -1118,10 +1285,12 @@ impl AudioBackend for Win32AudioBackend {
                 Ok(())
             }
             Err(err) if err.code() == E_NOINTERFACE || err.code().0 == REGDB_E_CLASSNOTREG_HR => {
+                // SAFETY: Fallback instantiation of `CPolicyConfigVistaClient` when `IPolicyConfig` is unavailable.
                 let vista: IPolicyConfigVista =
                     unsafe { CoCreateInstance(&CLSID_CPOLICY_CONFIG_VISTA_CLIENT, None, CLSCTX_ALL) }
                         .map_err(|e| map_win32_err(e, "CoCreateInstance(IPolicyConfigVista)"))?;
                 for &role in roles {
+                    // SAFETY: `vista` is a live `IPolicyConfigVista` COM reference and `dev_h` is NUL-terminated UTF-16.
                     let hr = unsafe { vista_set_default(&vista, PCWSTR(dev_h.as_ptr()), erole_from_default(role)) };
                     hr.ok()
                         .map_err(|e| map_win32_err(e, "IPolicyConfigVista::SetDefaultEndpoint"))?;
@@ -1138,8 +1307,10 @@ impl AudioBackend for Win32AudioBackend {
         let item = resolve_audio_target(&items, device_id)?;
         let dev_h = HSTRING::from(item.device_id.as_str());
 
+        // SAFETY: COM is initialized via `_com`; instantiates `CPolicyConfigClient`.
         let pc: IPolicyConfig = unsafe { CoCreateInstance(&CLSID_CPOLICY_CONFIG_CLIENT, None, CLSCTX_ALL) }
             .map_err(|e| map_win32_err(e, "CoCreateInstance(IPolicyConfig)"))?;
+        // SAFETY: `pc` is a live `IPolicyConfig` COM reference and `dev_h` is NUL-terminated UTF-16.
         let hr = unsafe { policy_set_visibility(&pc, PCWSTR(dev_h.as_ptr()), BOOL::from(enabled)) };
         hr.ok()
             .map_err(|e| map_win32_err(e, "IPolicyConfig::SetEndpointVisibility"))
@@ -1155,6 +1326,7 @@ impl AudioBackend for Win32AudioBackend {
     fn read_app_audio_configs(&self) -> WinctlResult<Vec<RawAppPropertyStoreRecord>> {
         let root_h = HSTRING::from(POLICY_STORE_KEY_PREFIX);
         let mut root_key = HKEY::default();
+        // SAFETY: Opens `HKCU\Software\Microsoft\Internet Explorer\LowRegistry\Audio\PolicyConfig\PropertyStore` read-only into `root_key`.
         let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &root_h, None, KEY_READ, &mut root_key) };
         if status == ERROR_FILE_NOT_FOUND || status == ERROR_NOT_FOUND {
             return Ok(Vec::new());
@@ -1169,6 +1341,7 @@ impl AudioBackend for Win32AudioBackend {
         loop {
             let mut name_buf = vec![0u16; 256];
             let mut name_len = name_buf.len() as u32;
+            // SAFETY: `root_key` is open and `name_buf` has capacity `name_len` (256 UTF-16 code units).
             let enum_status = unsafe {
                 RegEnumKeyExW(
                     root_key,
@@ -1194,7 +1367,9 @@ impl AudioBackend for Win32AudioBackend {
             let subkey_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
             let subkey_h = HSTRING::from(subkey_name.as_str());
             let mut sub_hkey = HKEY::default();
-            if unsafe { RegOpenKeyExW(root_key, &subkey_h, None, KEY_READ, &mut sub_hkey) } != ERROR_SUCCESS {
+            // SAFETY: Opens child `subkey_h` under valid `root_key` with `KEY_READ`, closed by `OwnedHKey`.
+            let open_sub = unsafe { RegOpenKeyExW(root_key, &subkey_h, None, KEY_READ, &mut sub_hkey) };
+            if open_sub != ERROR_SUCCESS {
                 continue;
             }
             let _sub_guard = OwnedHKey(sub_hkey);
@@ -1202,18 +1377,19 @@ impl AudioBackend for Win32AudioBackend {
 
             let bag_h = HSTRING::from(AUDIO_APP_PROPERTY_BAG_GUID);
             let mut bag_hkey = HKEY::default();
-            let (b3, b4, b5, raw_1sps) =
-                if unsafe { RegOpenKeyExW(sub_hkey, &bag_h, None, KEY_READ, &mut bag_hkey) } == ERROR_SUCCESS {
-                    let _bag_guard = OwnedHKey(bag_hkey);
-                    (
-                        query_reg_binary(bag_hkey, "3"),
-                        query_reg_binary(bag_hkey, "4"),
-                        query_reg_binary(bag_hkey, "5"),
-                        query_reg_binary(bag_hkey, "1").filter(|b| b.len() >= 8 && &b[4..8] == b"1SPS"),
-                    )
-                } else {
-                    (None, None, None, None)
-                };
+            // SAFETY: Opens property bag GUID subkey under valid `sub_hkey` with `KEY_READ`, closed by `OwnedHKey`.
+            let open_bag = unsafe { RegOpenKeyExW(sub_hkey, &bag_h, None, KEY_READ, &mut bag_hkey) };
+            let (b3, b4, b5, raw_1sps) = if open_bag == ERROR_SUCCESS {
+                let _bag_guard = OwnedHKey(bag_hkey);
+                (
+                    query_reg_binary(bag_hkey, "3"),
+                    query_reg_binary(bag_hkey, "4"),
+                    query_reg_binary(bag_hkey, "5"),
+                    query_reg_binary(bag_hkey, "1").filter(|b| b.len() >= 8 && &b[4..8] == b"1SPS"),
+                )
+            } else {
+                (None, None, None, None)
+            };
 
             records.push(RawAppPropertyStoreRecord {
                 registry_key: format!("HKCU\\{POLICY_STORE_KEY_PREFIX}\\{subkey_name}"),
@@ -1232,6 +1408,7 @@ impl AudioBackend for Win32AudioBackend {
         let subkey = validate_property_store_subkey(subkey)?;
         let root_h = HSTRING::from(POLICY_STORE_KEY_PREFIX);
         let mut root_key = HKEY::default();
+        // SAFETY: Opens `PropertyStore` root key under `HKCU` with `KEY_WRITE`, closed by `OwnedHKey`.
         let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &root_h, None, KEY_WRITE, &mut root_key) };
         if status != ERROR_SUCCESS {
             return Err(map_win32_status(status.0, "RegOpenKeyExW(PolicyConfig\\PropertyStore)"));
@@ -1240,6 +1417,7 @@ impl AudioBackend for Win32AudioBackend {
 
         let subkey_h = HSTRING::from(subkey);
         if patch.delete_subkey {
+            // SAFETY: `subkey` passed `validate_property_store_subkey` (single path component) under `root_key`.
             let del_status = unsafe { RegDeleteTreeW(root_key, &subkey_h) };
             if del_status != ERROR_SUCCESS {
                 return Err(map_win32_status(del_status.0, "RegDeleteTreeW(subkey)"));
@@ -1249,6 +1427,7 @@ impl AudioBackend for Win32AudioBackend {
 
         if let Some(ref def_val) = patch.default_value {
             let mut sub_key = HKEY::default();
+            // SAFETY: Creates/opens validated `subkey_h` under `root_key` with `KEY_WRITE`, closed by `OwnedHKey`.
             let sub_status = unsafe {
                 RegCreateKeyExW(
                     root_key,
@@ -1268,6 +1447,7 @@ impl AudioBackend for Win32AudioBackend {
             let _sub_guard = OwnedHKey(sub_key);
             let units: Vec<u16> = def_val.encode_utf16().chain(std::iter::once(0)).collect();
             let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+            // SAFETY: Writes NUL-terminated UTF-16 `REG_SZ` default value (`PCWSTR::null()`) on valid `sub_key`.
             let s = unsafe { RegSetValueExW(sub_key, PCWSTR::null(), None, REG_SZ, Some(&bytes)) };
             if s != ERROR_SUCCESS {
                 return Err(map_win32_status(s.0, "RegSetValueExW('(Default)')"));
@@ -1277,6 +1457,7 @@ impl AudioBackend for Win32AudioBackend {
         let bag_path = format!("{subkey}\\{AUDIO_APP_PROPERTY_BAG_GUID}");
         let bag_h = HSTRING::from(bag_path.as_str());
         let mut bag_key = HKEY::default();
+        // SAFETY: Creates/opens property bag GUID key under validated `subkey`, closed by `OwnedHKey`.
         let create_status = unsafe {
             RegCreateKeyExW(
                 root_key,
@@ -1298,12 +1479,14 @@ impl AudioBackend for Win32AudioBackend {
         if patch.clear_volume {
             delete_reg_value(bag_key, w!("3"), "RegDeleteValueW('3')")?;
         } else if let Some(ref bytes) = patch.raw_blob_3 {
+            // SAFETY: Writes `REG_BINARY` value `"3"` on valid `bag_key`.
             let s = unsafe { RegSetValueExW(bag_key, w!("3"), None, REG_BINARY, Some(bytes)) };
             if s != ERROR_SUCCESS {
                 return Err(map_win32_status(s.0, "RegSetValueExW('3')"));
             }
         } else if let Some(vol) = patch.volume_scalar {
             let bytes = encode_propvar_r4(vol)?;
+            // SAFETY: Writes encoded `VT_R4` `REG_BINARY` value `"3"` on valid `bag_key`.
             let s = unsafe { RegSetValueExW(bag_key, w!("3"), None, REG_BINARY, Some(&bytes)) };
             if s != ERROR_SUCCESS {
                 return Err(map_win32_status(s.0, "RegSetValueExW('3')"));
@@ -1312,12 +1495,14 @@ impl AudioBackend for Win32AudioBackend {
         if patch.clear_channels {
             delete_reg_value(bag_key, w!("4"), "RegDeleteValueW('4')")?;
         } else if let Some(ref bytes) = patch.raw_blob_4 {
+            // SAFETY: Writes `REG_BINARY` value `"4"` on valid `bag_key`.
             let s = unsafe { RegSetValueExW(bag_key, w!("4"), None, REG_BINARY, Some(bytes)) };
             if s != ERROR_SUCCESS {
                 return Err(map_win32_status(s.0, "RegSetValueExW('4')"));
             }
         } else if let Some(ref chs) = patch.channel_volumes {
             let bytes = encode_propvar_r4_array(chs)?;
+            // SAFETY: Writes encoded `VT_ARRAY|VT_R4` `REG_BINARY` value `"4"` on valid `bag_key`.
             let s = unsafe { RegSetValueExW(bag_key, w!("4"), None, REG_BINARY, Some(&bytes)) };
             if s != ERROR_SUCCESS {
                 return Err(map_win32_status(s.0, "RegSetValueExW('4')"));
@@ -1326,12 +1511,14 @@ impl AudioBackend for Win32AudioBackend {
         if patch.clear_mute {
             delete_reg_value(bag_key, w!("5"), "RegDeleteValueW('5')")?;
         } else if let Some(ref bytes) = patch.raw_blob_5 {
+            // SAFETY: Writes `REG_BINARY` value `"5"` on valid `bag_key`.
             let s = unsafe { RegSetValueExW(bag_key, w!("5"), None, REG_BINARY, Some(bytes)) };
             if s != ERROR_SUCCESS {
                 return Err(map_win32_status(s.0, "RegSetValueExW('5')"));
             }
         } else if let Some(muted) = patch.muted {
             let bytes = encode_propvar_bool(muted);
+            // SAFETY: Writes encoded `VT_BOOL` `REG_BINARY` value `"5"` on valid `bag_key`.
             let s = unsafe { RegSetValueExW(bag_key, w!("5"), None, REG_BINARY, Some(&bytes)) };
             if s != ERROR_SUCCESS {
                 return Err(map_win32_status(s.0, "RegSetValueExW('5')"));
@@ -1340,6 +1527,7 @@ impl AudioBackend for Win32AudioBackend {
         if patch.clear_1sps_container {
             delete_reg_value(bag_key, w!("1"), "RegDeleteValueW('1')")?;
         } else if let Some(ref bytes) = patch.raw_1sps_container {
+            // SAFETY: Writes `REG_BINARY` value `"1"` on valid `bag_key`.
             let s = unsafe { RegSetValueExW(bag_key, w!("1"), None, REG_BINARY, Some(bytes)) };
             if s != ERROR_SUCCESS {
                 return Err(map_win32_status(s.0, "RegSetValueExW('1')"));
@@ -1349,6 +1537,7 @@ impl AudioBackend for Win32AudioBackend {
     }
 
     fn run_wheel_listener(&self, rules: &[WheelRule], opts: &ListenerOptions) -> WinctlResult<Vec<WheelActionResult>> {
+        // SAFETY: Queries current executable module handle.
         let hinstance = unsafe { GetModuleHandleW(None) }.map_err(|e| map_win32_err(e, "GetModuleHandleW"))?;
         let class_name = w!("Winctl2RustWheelRawInput");
         let wc = WNDCLASSEXW {
@@ -1358,8 +1547,10 @@ impl AudioBackend for Win32AudioBackend {
             lpszClassName: class_name,
             ..Default::default()
         };
+        // SAFETY: `wc` is a properly initialized `WNDCLASSEXW` structure.
         let _atom = unsafe { RegisterClassExW(&wc) };
 
+        // SAFETY: Creates a message-only (`HWND_MESSAGE`) raw-input sink window destroyed by `OwnedHwnd`.
         let hwnd = unsafe {
             CreateWindowExW(
                 Default::default(),
@@ -1385,17 +1576,20 @@ impl AudioBackend for Win32AudioBackend {
             dwFlags: RIDEV_INPUTSINK,
             hwndTarget: hwnd,
         };
+        // SAFETY: Registers non-hooking `RIDEV_INPUTSINK` mouse device targeting `hwnd`, removed on drop by `RawInputGuard`.
         unsafe { RegisterRawInputDevices(&[rid], size_of::<RAWINPUTDEVICE>() as u32) }
             .map_err(|e| map_win32_err(e, "RegisterRawInputDevices(RIDEV_INPUTSINK)"))?;
         let _raw_guard = RawInputGuard { registered: true };
 
         let timer_ms = opts.duration_ms.clamp(1, 60_000) as u32;
+        // SAFETY: Attaches bounded deadline timer ID 1 to `hwnd` so `GetMessageW` unblocks when `duration_ms` elapses.
         let _timer_id = unsafe { SetTimer(Some(hwnd), 1, timer_ms, None) };
         let deadline = Instant::now() + Duration::from_millis(u64::from(timer_ms));
         let mut results = Vec::new();
 
         let mut msg = MSG::default();
         while Instant::now() < deadline && results.len() < opts.max_events {
+            // SAFETY: Dequeues messages strictly for `hwnd` on the current thread into stack `msg`.
             let ret = unsafe { GetMessageW(&mut msg, Some(hwnd), 0, 0) };
             if ret.0 <= 0 {
                 break;
@@ -1432,11 +1626,13 @@ impl AudioBackend for Win32AudioBackend {
                     }
                 }
             }
+            // SAFETY: Dispatches `msg` just retrieved by `GetMessageW` on the current thread.
             unsafe {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }
+        // SAFETY: Cancels timer ID 1 on valid `hwnd` before `_hwnd_guard` destroys the window.
         unsafe {
             let _ = KillTimer(Some(hwnd), 1);
         }
@@ -1446,17 +1642,23 @@ impl AudioBackend for Win32AudioBackend {
 
 impl Win32AudioBackend {
     fn set_subunit_db(&self, device: &IMMDevice, sub_gid: &str, db: f32) -> WinctlResult<()> {
+        // SAFETY: Activates `IDeviceTopology` on valid `IMMDevice`.
         let topo: IDeviceTopology =
             unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|e| map_win32_err(e, "Activate(IDeviceTopology)"))?;
+        // SAFETY: Queries connector 0 on valid `IDeviceTopology`.
         let conn = unsafe { topo.GetConnector(0) }.map_err(|e| map_win32_err(e, "GetConnector"))?;
+        // SAFETY: Queries peer hardware `IConnector`.
         let connected = unsafe { conn.GetConnectedTo() }.map_err(|e| map_win32_err(e, "GetConnectedTo"))?;
         let start = connected.cast::<IPart>().map_err(|e| map_win32_err(e, "cast<IPart>"))?;
         if let Some(part) = find_part_by_gid(start, sub_gid) {
             let mut ptr: *mut c_void = null_mut();
+            // SAFETY: Activates `IAudioVolumeLevel` on valid `IPart` into `ptr`.
             unsafe { part.Activate(CLSCTX_ALL.0, &IAudioVolumeLevel::IID, Some(&mut ptr)) }
                 .map_err(|e| map_win32_err(e, "IPart::Activate(IAudioVolumeLevel)"))?;
+            // SAFETY: `ptr` is a freshly AddRef'd `IAudioVolumeLevel` pointer returned by `IPart::Activate`.
             let avl = unsafe { IAudioVolumeLevel::from_raw(ptr) };
             let pcd: IPerChannelDbLevel = avl.into();
+            // SAFETY: Sets uniform dB level across all channels on valid `IPerChannelDbLevel`.
             unsafe { pcd.SetLevelUniform(db, None) }.map_err(|e| map_win32_err(e, "SetLevelUniform"))?;
             return Ok(());
         }
@@ -1466,23 +1668,32 @@ impl Win32AudioBackend {
     }
 
     fn set_subunit_mute(&self, device: &IMMDevice, sub_gid: &str, mode: MuteAction) -> WinctlResult<bool> {
+        // SAFETY: Activates `IDeviceTopology` on valid `IMMDevice`.
         let topo: IDeviceTopology =
             unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|e| map_win32_err(e, "Activate(IDeviceTopology)"))?;
+        // SAFETY: Queries connector 0 on valid `IDeviceTopology`.
         let conn = unsafe { topo.GetConnector(0) }.map_err(|e| map_win32_err(e, "GetConnector"))?;
+        // SAFETY: Queries peer hardware `IConnector`.
         let connected = unsafe { conn.GetConnectedTo() }.map_err(|e| map_win32_err(e, "GetConnectedTo"))?;
         let start = connected.cast::<IPart>().map_err(|e| map_win32_err(e, "cast<IPart>"))?;
         if let Some(part) = find_part_by_gid(start, sub_gid) {
             let mut ptr: *mut c_void = null_mut();
+            // SAFETY: Activates `IAudioMute` on valid `IPart` into `ptr`.
             unsafe { part.Activate(CLSCTX_ALL.0, &IAudioMute::IID, Some(&mut ptr)) }
                 .map_err(|e| map_win32_err(e, "IPart::Activate(IAudioMute)"))?;
+            // SAFETY: `ptr` is a freshly AddRef'd `IAudioMute` pointer returned by `IPart::Activate`.
             let am = unsafe { IAudioMute::from_raw(ptr) };
             let target = match mode {
                 MuteAction::Mute => true,
                 MuteAction::Unmute => false,
-                MuteAction::Toggle => !unsafe { am.GetMute() }
-                    .map_err(|e| map_win32_err(e, "IAudioMute::GetMute"))?
-                    .as_bool(),
+                MuteAction::Toggle => {
+                    // SAFETY: Queries current subunit mute state on valid `IAudioMute`.
+                    !unsafe { am.GetMute() }
+                        .map_err(|e| map_win32_err(e, "IAudioMute::GetMute"))?
+                        .as_bool()
+                }
             };
+            // SAFETY: Sets subunit mute state on valid `IAudioMute`.
             unsafe { am.SetMute(target, None) }.map_err(|e| map_win32_err(e, "IAudioMute::SetMute"))?;
             return Ok(target);
         }
@@ -1496,6 +1707,7 @@ fn find_part_by_gid(start: IPart, target_gid: &str) -> Option<IPart> {
     let mut visited = std::collections::HashSet::new();
     let mut stack = vec![start];
     while let Some(part) = stack.pop() {
+        // SAFETY: Queries global ID `PWSTR` on valid `IPart`, freed via `OwnedCoTaskPwstr`.
         let gid = unsafe { part.GetGlobalId() }
             .map(|pw| OwnedCoTaskPwstr(pw).to_string_lossy())
             .unwrap_or_default();
@@ -1505,13 +1717,17 @@ fn find_part_by_gid(start: IPart, target_gid: &str) -> Option<IPart> {
         if !gid.is_empty() && !visited.insert(gid) {
             continue;
         }
-        for list in [unsafe { part.EnumPartsIncoming() }, unsafe { part.EnumPartsOutgoing() }]
-            .into_iter()
-            .flatten()
-        {
+        // SAFETY: Enumerates incoming parts on valid `IPart`.
+        let incoming = unsafe { part.EnumPartsIncoming() };
+        // SAFETY: Enumerates outgoing parts on valid `IPart`.
+        let outgoing = unsafe { part.EnumPartsOutgoing() };
+        for list in [incoming, outgoing].into_iter().flatten() {
+            // SAFETY: Queries part count on valid `IPartsList`.
             let count = unsafe { list.GetCount() }.unwrap_or(0);
             for i in 0..count {
-                if let Ok(child) = unsafe { list.GetPart(i) } {
+                // SAFETY: `i < count` on valid `IPartsList`.
+                let child_res = unsafe { list.GetPart(i) };
+                if let Ok(child) = child_res {
                     stack.push(child);
                 }
             }
@@ -1525,12 +1741,14 @@ fn query_reg_sz(hkey: HKEY, name: Option<&str>) -> Option<String> {
     let pc = name_h.as_ref().map(|h| PCWSTR(h.as_ptr())).unwrap_or(PCWSTR::null());
     let mut reg_type = REG_VALUE_TYPE(0);
     let mut byte_len = 0u32;
+    // SAFETY: Queries required byte size and value type of `pc` on open `hkey`.
     let st = unsafe { RegQueryValueExW(hkey, pc, None, Some(&mut reg_type), None, Some(&mut byte_len)) };
     if st != ERROR_SUCCESS || reg_type != REG_SZ || byte_len == 0 {
         return None;
     }
     let mut buf = vec![0u8; byte_len as usize];
-    if unsafe {
+    // SAFETY: `buf` is allocated with `byte_len` bytes matching `byte_len` passed to `RegQueryValueExW`.
+    let read_st = unsafe {
         RegQueryValueExW(
             hkey,
             pc,
@@ -1539,8 +1757,8 @@ fn query_reg_sz(hkey: HKEY, name: Option<&str>) -> Option<String> {
             Some(buf.as_mut_ptr()),
             Some(&mut byte_len),
         )
-    } != ERROR_SUCCESS
-    {
+    };
+    if read_st != ERROR_SUCCESS {
         return None;
     }
     let units: Vec<u16> = buf[..byte_len as usize]
@@ -1553,6 +1771,7 @@ fn query_reg_sz(hkey: HKEY, name: Option<&str>) -> Option<String> {
 }
 
 fn delete_reg_value(hkey: HKEY, name: PCWSTR, context: &str) -> WinctlResult<()> {
+    // SAFETY: `hkey` is open with `KEY_WRITE` and `name` is a static NUL-terminated UTF-16 `PCWSTR`.
     let status = unsafe { RegDeleteValueW(hkey, name) };
     if status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND || status == ERROR_NOT_FOUND {
         return Ok(());
@@ -1564,12 +1783,14 @@ fn query_reg_binary(hkey: HKEY, name: &str) -> Option<Vec<u8>> {
     let name_h = HSTRING::from(name);
     let mut reg_type = REG_VALUE_TYPE(0);
     let mut byte_len = 0u32;
+    // SAFETY: Queries required byte size and value type of `name_h` on open `hkey`.
     let st = unsafe { RegQueryValueExW(hkey, &name_h, None, Some(&mut reg_type), None, Some(&mut byte_len)) };
     if st != ERROR_SUCCESS || reg_type != REG_BINARY || byte_len == 0 {
         return None;
     }
     let mut buf = vec![0u8; byte_len as usize];
-    if unsafe {
+    // SAFETY: `buf` is allocated with `byte_len` bytes matching `byte_len` passed to `RegQueryValueExW`.
+    let read_st = unsafe {
         RegQueryValueExW(
             hkey,
             &name_h,
@@ -1578,26 +1799,30 @@ fn query_reg_binary(hkey: HKEY, name: &str) -> Option<Vec<u8>> {
             Some(buf.as_mut_ptr()),
             Some(&mut byte_len),
         )
-    } != ERROR_SUCCESS
-    {
+    };
+    if read_st != ERROR_SUCCESS {
         return None;
     }
     buf.truncate(byte_len as usize);
     Some(buf)
 }
 
+// SAFETY: Standard Win32 `WNDPROC` forwarding all raw-input sink window messages to `DefWindowProcW`.
 unsafe extern "system" fn wheel_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // SAFETY: `hwnd`, `msg`, `wparam`, and `lparam` are supplied by the Win32 message dispatcher.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
 fn read_mouse_wheel_delta(hraw: HRAWINPUT) -> Option<i16> {
     let mut size = 0u32;
     let header_size = size_of::<RAWINPUTHEADER>() as u32;
+    // SAFETY: Queries required `RAWINPUT` byte size for `hraw` by passing `None` buffer.
     let r = unsafe { GetRawInputData(hraw, RID_INPUT, None, &mut size, header_size) };
     if r == u32::MAX || (size as usize) < size_of::<RAWINPUT>() {
         return None;
     }
     let mut buf = vec![0u8; size as usize];
+    // SAFETY: `buf` is allocated with `size` bytes (`>= size_of::<RAWINPUT>()`).
     let copied = unsafe {
         GetRawInputData(
             hraw,
@@ -1610,47 +1835,54 @@ fn read_mouse_wheel_delta(hraw: HRAWINPUT) -> Option<i16> {
     if copied == u32::MAX || (copied as usize) < size_of::<RAWINPUT>() {
         return None;
     }
+    // SAFETY: `copied >= size_of::<RAWINPUT>()` and `read_unaligned` handles `Vec<u8>`'s 1-byte alignment safely.
     let raw: RAWINPUT = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<RAWINPUT>()) };
     if raw.header.dwType != RIM_TYPEMOUSE.0 {
         return None;
     }
+    // SAFETY: `raw.header.dwType == RIM_TYPEMOUSE`, so `raw.data.mouse` union arm is active.
     let flags = unsafe { raw.data.mouse.Anonymous.Anonymous.usButtonFlags };
     if (flags & (RI_MOUSE_WHEEL as u16)) == 0 {
         return None;
     }
+    // SAFETY: `RI_MOUSE_WHEEL` bit is set in `usButtonFlags`, so `usButtonData` holds signed wheel delta.
     let delta = unsafe { raw.data.mouse.Anonymous.Anonymous.usButtonData as i16 };
     Some(delta)
 }
 
 fn is_vk_down(vk: u16) -> bool {
+    // SAFETY: Read-only query of asynchronous key state for virtual-key code `vk`.
     (unsafe { GetAsyncKeyState(i32::from(vk)) } as u16 & 0x8000) != 0
 }
 
 fn capture_pointer_context(wheel_delta: i16) -> PointerWheelEvent {
     let mut pt = POINT::default();
+    // SAFETY: `pt` is a valid stack `POINT` out-pointer.
     let _ = unsafe { GetCursorPos(&mut pt) };
 
     let mut over_taskbar = false;
-    if let Ok(tray) = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) } {
+    // SAFETY: Searches for standard Explorer taskbar class `"Shell_TrayWnd"`.
+    let tray_res = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) };
+    if let Ok(tray) = tray_res {
         let mut rect = RECT::default();
-        if unsafe { GetWindowRect(tray, &mut rect) }.is_ok()
-            && pt.x >= rect.left
-            && pt.x < rect.right
-            && pt.y >= rect.top
-            && pt.y < rect.bottom
-        {
+        // SAFETY: `rect` is a valid stack `RECT` out-pointer.
+        let rect_ok = unsafe { GetWindowRect(tray, &mut rect) }.is_ok();
+        if rect_ok && pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < rect.bottom {
             over_taskbar = true;
         }
     }
 
     let mut screen_edge = None;
+    // SAFETY: Resolves nearest `HMONITOR` containing or closest to `pt`.
     let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
     if !hmon.is_invalid() {
         let mut mi = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        if unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
+        // SAFETY: `mi.cbSize` is initialized to `size_of::<MONITORINFO>()`.
+        let info_ok = unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool();
+        if info_ok {
             const EDGE_PX: i32 = 8;
             if pt.x <= mi.rcMonitor.left + EDGE_PX {
                 screen_edge = Some(ScreenEdgeKind::Left);
@@ -1664,9 +1896,11 @@ fn capture_pointer_context(wheel_delta: i16) -> PointerWheelEvent {
         }
     }
 
+    // SAFETY: Queries current foreground window handle.
     let fg = unsafe { GetForegroundWindow() };
     let mut class_buf = [0u16; 128];
     let class_len = if !fg.0.is_null() {
+        // SAFETY: `class_buf` is a writable UTF-16 slice of 128 elements.
         unsafe { GetClassNameW(fg, &mut class_buf) }
     } else {
         0

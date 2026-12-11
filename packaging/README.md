@@ -18,10 +18,10 @@ Installed portable command aliases: `winctl2rust`, `winctl2rust-win32`, `winctl2
 
 ## 2. Homebrew (`macOS` & `Linux`)
 
-Copy `packaging/homebrew/winctl2rust.rb` into `Formula/winctl2rust.rb` of a tap repository (e.g., `adpaolucci/homebrew-tap`):
+Copy `packaging/homebrew/winctl2rust.rb` into `Formula/winctl2rust.rb` of a tap repository (e.g., `TitanHold/homebrew-tap`):
 
 ```bash
-brew install adpaolucci/tap/winctl2rust
+brew install TitanHold/tap/winctl2rust
 # Or test locally directly from file:
 brew install --formula ./packaging/homebrew/winctl2rust.rb
 brew test winctl2rust
