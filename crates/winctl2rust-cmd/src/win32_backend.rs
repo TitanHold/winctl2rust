@@ -92,6 +92,7 @@ struct OwnedHandle(HANDLE);
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
+            // SAFETY: `self.0` is an owned Win32 kernel handle closed once on drop.
             unsafe {
                 let _ = CloseHandle(self.0);
             }
@@ -104,6 +105,7 @@ struct OwnedScHandle(SC_HANDLE);
 impl Drop for OwnedScHandle {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
+            // SAFETY: `self.0` is an owned Service Control Manager/Service handle closed once on drop.
             unsafe {
                 let _ = CloseServiceHandle(self.0);
             }
@@ -116,6 +118,7 @@ struct OwnedHKey(HKEY);
 impl Drop for OwnedHKey {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
+            // SAFETY: `self.0` is an owned registry key handle opened via `RegCreateKeyExW` and closed once on drop.
             unsafe {
                 let _ = RegCloseKey(self.0);
             }
@@ -134,6 +137,7 @@ impl ComApartmentGuard {
         } else {
             COINIT_APARTMENTTHREADED
         };
+        // SAFETY: Initializes COM on the current thread with the requested apartment model.
         let hr = unsafe { CoInitializeEx(None, model) };
         if hr.is_ok() {
             Ok(Self { should_uninit: true })
@@ -148,6 +152,7 @@ impl ComApartmentGuard {
 impl Drop for ComApartmentGuard {
     fn drop(&mut self) {
         if self.should_uninit {
+            // SAFETY: Balanced with a successful `CoInitializeEx` call on the same thread.
             unsafe {
                 CoUninitialize();
             }
@@ -164,6 +169,7 @@ impl OwnedVariant {
 
     fn from_i32(value: i32) -> Self {
         let mut v = VARIANT::default();
+        // SAFETY: `v` is a freshly zeroed `VARIANT`; setting `vt = VT_I4` and `lVal` initializes a valid 32-bit integer variant.
         unsafe {
             (*v.Anonymous.Anonymous).vt = VT_I4;
             (*v.Anonymous.Anonymous).Anonymous.lVal = value;
@@ -178,6 +184,7 @@ impl OwnedVariant {
 
 impl Drop for OwnedVariant {
     fn drop(&mut self) {
+        // SAFETY: `self.0` is a valid initialized `VARIANT` (`VT_EMPTY` or `VT_I4`) cleared once on drop.
         unsafe {
             let _ = VariantClear(&mut self.0);
         }
@@ -188,6 +195,7 @@ struct ClipboardGuard;
 
 impl ClipboardGuard {
     fn open() -> WinctlResult<Self> {
+        // SAFETY: Opens the clipboard associated with the current task (`hwnd = None`).
         unsafe { OpenClipboard(None) }.map_err(|e| map_win32_err(e, "OpenClipboard"))?;
         Ok(Self)
     }
@@ -195,6 +203,7 @@ impl ClipboardGuard {
 
 impl Drop for ClipboardGuard {
     fn drop(&mut self) {
+        // SAFETY: `ClipboardGuard` is only created after `OpenClipboard` succeeds on the current thread.
         unsafe {
             let _ = CloseClipboard();
         }
@@ -209,6 +218,7 @@ struct ProcAttrListGuard {
 impl ProcAttrListGuard {
     fn new(attribute_count: u32) -> WinctlResult<Self> {
         let mut size = 0usize;
+        // SAFETY: First call with `None` buffer queries required byte size into `size`.
         unsafe {
             let _ = InitializeProcThreadAttributeList(None, attribute_count, None, &mut size);
         }
@@ -221,6 +231,7 @@ impl ProcAttrListGuard {
         let words = size.div_ceil(size_of::<u64>());
         let mut storage = vec![0u64; words];
         let attr_list = LPPROC_THREAD_ATTRIBUTE_LIST(storage.as_mut_ptr().cast::<c_void>());
+        // SAFETY: `storage` is 8-byte aligned and holds at least `size` bytes, and `_storage` is kept alive alongside `attr_list`.
         unsafe { InitializeProcThreadAttributeList(Some(attr_list), attribute_count, None, &mut size) }
             .map_err(|e| map_win32_err(e, "InitializeProcThreadAttributeList"))?;
         Ok(Self {
@@ -236,6 +247,7 @@ impl ProcAttrListGuard {
 
 impl Drop for ProcAttrListGuard {
     fn drop(&mut self) {
+        // SAFETY: `self.attr_list` was initialized by `InitializeProcThreadAttributeList` and `_storage` drops after `Drop::drop`.
         unsafe {
             DeleteProcThreadAttributeList(self.attr_list);
         }
@@ -283,6 +295,7 @@ impl CmdBackend for Win32CmdBackend {
         match cmd {
             ScriptCommand::Speak { text, async_mode } => {
                 let _com = ComApartmentGuard::init(false)?;
+                // SAFETY: COM is initialized via `_com`; instantiates SAPI `SpVoice` COM object.
                 let voice: ISpVoice = unsafe { CoCreateInstance(&SpVoice, None, CLSCTX_ALL) }
                     .map_err(|e| map_win32_err(e, "CoCreateInstance(SpVoice)"))?;
                 let flags = if *async_mode {
@@ -291,6 +304,7 @@ impl CmdBackend for Win32CmdBackend {
                     SPF_DEFAULT.0 as u32
                 };
                 let wide = HSTRING::from(text.as_str());
+                // SAFETY: `voice` is a valid `ISpVoice` COM interface and `wide` is a valid UTF-16 `HSTRING`.
                 unsafe { voice.Speak(&wide, flags, None) }.map_err(|e| map_win32_err(e, "ISpVoice::Speak"))?;
                 Ok(ScriptStepResult {
                     verb: "speak".to_string(),
@@ -300,25 +314,33 @@ impl CmdBackend for Win32CmdBackend {
             }
             ScriptCommand::Clipboard { op, text } => {
                 let _clip = ClipboardGuard::open()?;
+                // SAFETY: Clipboard is open on the current thread via `_clip`.
                 unsafe { EmptyClipboard() }.map_err(|e| map_win32_err(e, "EmptyClipboard"))?;
                 if matches!(op, ClipboardOp::Set) {
                     let payload = text.as_deref().unwrap_or("");
                     let wide = to_wide_null(payload);
                     let byte_len = wide.len() * size_of::<u16>();
+                    // SAFETY: Allocates moveable global memory block of `byte_len` bytes for `CF_UNICODETEXT`.
                     let hglobal: HGLOBAL =
                         unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_len) }.map_err(|e| map_win32_err(e, "GlobalAlloc"))?;
+                    // SAFETY: Locks `hglobal` just allocated above.
                     let ptr = unsafe { GlobalLock(hglobal) };
                     if ptr.is_null() {
+                        // SAFETY: `hglobal` was not transferred to clipboard and is freed on lock failure.
                         unsafe {
                             let _ = GlobalFree(Some(hglobal));
                         }
                         return Err(WinctlError::win32(0, "GlobalLock returned null"));
                     }
+                    // SAFETY: `ptr` points to `byte_len` bytes (`wide.len()` u16 units) and `wide` is disjoint; unlocked immediately after copy.
                     unsafe {
                         copy_nonoverlapping(wide.as_ptr(), ptr.cast::<u16>(), wide.len());
                         let _ = GlobalUnlock(hglobal);
                     }
-                    if let Err(e) = unsafe { SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(hglobal.0))) } {
+                    // SAFETY: Clipboard is open and `hglobal` is unlocked; ownership transfers to the OS on `Ok`.
+                    let set_res = unsafe { SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(hglobal.0))) };
+                    if let Err(e) = set_res {
+                        // SAFETY: `SetClipboardData` failed, so caller retains ownership of `hglobal` and frees it.
                         unsafe {
                             let _ = GlobalFree(Some(hglobal));
                         }
@@ -333,20 +355,27 @@ impl CmdBackend for Win32CmdBackend {
             }
             ScriptCommand::MuteSysVolume { mode } => {
                 let _com = ComApartmentGuard::init(true)?;
+                // SAFETY: COM is initialized via `_com`; creates `MMDeviceEnumerator`.
                 let enumerator: IMMDeviceEnumerator =
                     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
                         .map_err(|e| map_win32_err(e, "CoCreateInstance(MMDeviceEnumerator)"))?;
+                // SAFETY: Queries default console render audio endpoint on valid `enumerator`.
                 let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
                     .map_err(|e| map_win32_err(e, "GetDefaultAudioEndpoint"))?;
+                // SAFETY: Activates `IAudioEndpointVolume` on valid `IMMDevice`.
                 let endpoint: IAudioEndpointVolume = unsafe { device.Activate(CLSCTX_ALL, None) }
                     .map_err(|e| map_win32_err(e, "IMMDevice::Activate(IAudioEndpointVolume)"))?;
                 let target_mute = match mode {
                     MuteMode::Unmute => false,
                     MuteMode::Mute => true,
-                    MuteMode::Toggle => !unsafe { endpoint.GetMute() }
-                        .map_err(|e| map_win32_err(e, "IAudioEndpointVolume::GetMute"))?
-                        .as_bool(),
+                    MuteMode::Toggle => {
+                        // SAFETY: Reads current mute state from valid `endpoint`.
+                        !unsafe { endpoint.GetMute() }
+                            .map_err(|e| map_win32_err(e, "IAudioEndpointVolume::GetMute"))?
+                            .as_bool()
+                    }
                 };
+                // SAFETY: Updates mute state on valid `endpoint` with null event-context GUID pointer.
                 unsafe { endpoint.SetMute(target_mute, std::ptr::null()) }
                     .map_err(|e| map_win32_err(e, "IAudioEndpointVolume::SetMute"))?;
                 Ok(ScriptStepResult {
@@ -362,15 +391,19 @@ impl CmdBackend for Win32CmdBackend {
                     )));
                 }
                 let _com = ComApartmentGuard::init(true)?;
+                // SAFETY: COM is initialized via `_com`; creates `MMDeviceEnumerator`.
                 let enumerator: IMMDeviceEnumerator =
                     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
                         .map_err(|e| map_win32_err(e, "CoCreateInstance(MMDeviceEnumerator)"))?;
+                // SAFETY: Queries default console render audio endpoint on valid `enumerator`.
                 let endpoint_device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
                     .map_err(|e| map_win32_err(e, "GetDefaultAudioEndpoint"))?;
+                // SAFETY: Activates `IAudioEndpointVolume` on valid `endpoint_device`.
                 let endpoint: IAudioEndpointVolume = unsafe { endpoint_device.Activate(CLSCTX_ALL, None) }
                     .map_err(|e| map_win32_err(e, "IMMDevice::Activate(IAudioEndpointVolume)"))?;
                 let avg = (f32::from(*left) + f32::from(*right)) / (2.0 * 65535.0);
                 let scalar = avg.clamp(0.0, 1.0);
+                // SAFETY: Sets normalized scalar `[0.0, 1.0]` on valid `endpoint` with null event-context pointer.
                 unsafe { endpoint.SetMasterVolumeLevelScalar(scalar, std::ptr::null()) }
                     .map_err(|e| map_win32_err(e, "SetMasterVolumeLevelScalar"))?;
                 Ok(ScriptStepResult {
@@ -380,6 +413,7 @@ impl CmdBackend for Win32CmdBackend {
                 })
             }
             ScriptCommand::Monitor { state } => {
+                // SAFETY: Broadcasts asynchronous `WM_SYSCOMMAND` (`SC_MONITORPOWER`) to top-level windows.
                 unsafe {
                     PostMessageW(
                         Some(HWND_BROADCAST),
@@ -397,6 +431,7 @@ impl CmdBackend for Win32CmdBackend {
             }
             ScriptCommand::ScreenSaver => {
                 const SC_SCREENSAVE_CMD: usize = 0xF140;
+                // SAFETY: Broadcasts asynchronous `WM_SYSCOMMAND` (`SC_SCREENSAVE`) to top-level windows.
                 unsafe {
                     PostMessageW(
                         Some(HWND_BROADCAST),
@@ -425,8 +460,10 @@ impl CmdBackend for Win32CmdBackend {
                 description,
             } => {
                 let _com = ComApartmentGuard::init(false)?;
+                // SAFETY: COM is initialized via `_com`; creates in-proc `ShellLink` COM object.
                 let link: IShellLinkW = unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }
                     .map_err(|e| map_win32_err(e, "CoCreateInstance(ShellLink)"))?;
+                // SAFETY: Invokes standard `IShellLinkW` property setters with valid temporary `HSTRING` buffers.
                 unsafe {
                     link.SetPath(&HSTRING::from(target.as_str()))
                         .map_err(|e| map_win32_err(e, "IShellLinkW::SetPath"))?;
@@ -458,6 +495,7 @@ impl CmdBackend for Win32CmdBackend {
                 lnk_path.push(format!("{safe_title}.lnk"));
                 let persist: IPersistFile = link.cast().map_err(|e| map_win32_err(e, "IPersistFile cast"))?;
                 let path_h = HSTRING::from(lnk_path.to_string_lossy().as_ref());
+                // SAFETY: `persist` is a valid `IPersistFile` interface and `path_h` is a NUL-terminated UTF-16 path.
                 unsafe { persist.Save(&path_h, true) }.map_err(|e| map_win32_err(e, "IPersistFile::Save"))?;
                 Ok(ScriptStepResult {
                     verb: "shortcut".to_string(),
@@ -488,6 +526,7 @@ impl CmdBackend for Win32CmdBackend {
                 let (root, subkey) = split_registry_key(key)?;
                 let subkey_h = HSTRING::from(subkey);
                 let mut hkey = HKEY::default();
+                // SAFETY: Opens/creates `subkey_h` under predefined `root` hive into `hkey`, closed by `OwnedHKey`.
                 let status = unsafe {
                     RegCreateKeyExW(
                         root,
@@ -507,6 +546,7 @@ impl CmdBackend for Win32CmdBackend {
                 let _guard = OwnedHKey(hkey);
                 let (win_type, bytes) = encode_registry_bytes(*reg_type, data)?;
                 let val_h = HSTRING::from(value_name.as_str());
+                // SAFETY: `hkey` is open with `KEY_WRITE` and `bytes` slice encodes a valid payload for `win_type`.
                 let set_status = unsafe { RegSetValueExW(hkey, &val_h, None, win_type, Some(&bytes)) };
                 if set_status != ERROR_SUCCESS {
                     return Err(map_win32_status(set_status.0, "RegSetValueExW"));
@@ -518,6 +558,7 @@ impl CmdBackend for Win32CmdBackend {
                 })
             }
             ScriptCommand::Service { action, name } => {
+                // SAFETY: Connects to local Service Control Manager with `SC_MANAGER_CONNECT`, closed by `OwnedScHandle`.
                 let scm = unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }
                     .map_err(|e| map_win32_err(e, "OpenSCManagerW"))?;
                 let _scm_guard = OwnedScHandle(scm);
@@ -527,23 +568,36 @@ impl CmdBackend for Win32CmdBackend {
                     ServiceAction::Pause | ServiceAction::Continue => SERVICE_PAUSE_CONTINUE,
                     ServiceAction::Restart => SERVICE_START | SERVICE_STOP,
                 };
+                // SAFETY: Opens named service under valid `scm` handle, closed by `OwnedScHandle`.
                 let svc = unsafe { OpenServiceW(scm, &HSTRING::from(name.as_str()), desired) }
                     .map_err(|e| map_win32_err(e, "OpenServiceW"))?;
                 let _svc_guard = OwnedScHandle(svc);
                 let mut status = SERVICE_STATUS::default();
                 match action {
                     ServiceAction::Start => {
+                        // SAFETY: Starts valid `svc` handle with no service argument vector.
                         unsafe { StartServiceW(svc, None) }.map_err(|e| map_win32_err(e, "StartServiceW"))?
                     }
-                    ServiceAction::Stop => unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut status) }
-                        .map_err(|e| map_win32_err(e, "ControlService(STOP)"))?,
-                    ServiceAction::Pause => unsafe { ControlService(svc, SERVICE_CONTROL_PAUSE, &mut status) }
-                        .map_err(|e| map_win32_err(e, "ControlService(PAUSE)"))?,
-                    ServiceAction::Continue => unsafe { ControlService(svc, SERVICE_CONTROL_CONTINUE, &mut status) }
-                        .map_err(|e| map_win32_err(e, "ControlService(CONTINUE)"))?,
+                    ServiceAction::Stop => {
+                        // SAFETY: Sends `SERVICE_CONTROL_STOP` to valid `svc` with stack `status` out-pointer.
+                        unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut status) }
+                            .map_err(|e| map_win32_err(e, "ControlService(STOP)"))?
+                    }
+                    ServiceAction::Pause => {
+                        // SAFETY: Sends `SERVICE_CONTROL_PAUSE` to valid `svc` with stack `status` out-pointer.
+                        unsafe { ControlService(svc, SERVICE_CONTROL_PAUSE, &mut status) }
+                            .map_err(|e| map_win32_err(e, "ControlService(PAUSE)"))?
+                    }
+                    ServiceAction::Continue => {
+                        // SAFETY: Sends `SERVICE_CONTROL_CONTINUE` to valid `svc` with stack `status` out-pointer.
+                        unsafe { ControlService(svc, SERVICE_CONTROL_CONTINUE, &mut status) }
+                            .map_err(|e| map_win32_err(e, "ControlService(CONTINUE)"))?
+                    }
                     ServiceAction::Restart => {
+                        // SAFETY: Requests stop on valid `svc`, waits briefly, then starts `svc`.
                         let _ = unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut status) };
                         thread::sleep(Duration::from_millis(250));
+                        // SAFETY: `svc` was opened with `SERVICE_START | SERVICE_STOP`.
                         unsafe { StartServiceW(svc, None) }.map_err(|e| map_win32_err(e, "StartServiceW"))?;
                     }
                 }
@@ -561,11 +615,13 @@ impl CmdBackend for Win32CmdBackend {
             } => {
                 let hwnds = match find_by {
                     WinSelector::Title => {
+                        // SAFETY: Searches top-level windows matching UTF-16 `target` title.
                         let hwnd = unsafe { FindWindowW(None, &HSTRING::from(target.as_str())) }
                             .map_err(|e| map_win32_err(e, "FindWindowW(title)"))?;
                         vec![hwnd]
                     }
                     WinSelector::Class => {
+                        // SAFETY: Searches top-level windows matching UTF-16 `target` class name.
                         let hwnd = unsafe { FindWindowW(&HSTRING::from(target.as_str()), None) }
                             .map_err(|e| map_win32_err(e, "FindWindowW(class)"))?;
                         vec![hwnd]
@@ -580,6 +636,7 @@ impl CmdBackend for Win32CmdBackend {
                         vec![HWND(parsed as *mut c_void)]
                     }
                     WinSelector::Active => {
+                        // SAFETY: Queries current foreground window handle.
                         let fg = unsafe { GetForegroundWindow() };
                         if fg.0.is_null() {
                             return Err(WinctlError::InvalidInput(
@@ -623,6 +680,7 @@ impl CmdBackend for Win32CmdBackend {
                         let mut matched = Vec::new();
                         for hwnd in enumerate_top_level_windows(false)? {
                             let mut pid = 0u32;
+                            // SAFETY: `pid` is a valid stack `u32` out-pointer.
                             unsafe {
                                 let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
                             }
@@ -649,27 +707,46 @@ impl CmdBackend for Win32CmdBackend {
                 let txt = (*action == WinAction::SetText).then(|| to_wide_null(settext_payload));
                 for hwnd in &hwnds {
                     match action {
-                        WinAction::Show => unsafe {
-                            let _ = ShowWindow(*hwnd, SW_SHOW);
-                        },
-                        WinAction::Hide => unsafe {
-                            let _ = ShowWindow(*hwnd, SW_HIDE);
-                        },
-                        WinAction::Min => unsafe {
-                            let _ = ShowWindow(*hwnd, SW_MINIMIZE);
-                        },
-                        WinAction::Max => unsafe {
-                            let _ = ShowWindow(*hwnd, SW_SHOWMAXIMIZED);
-                        },
-                        WinAction::Normal | WinAction::Activate => unsafe {
-                            let _ = ShowWindow(*hwnd, SW_RESTORE);
-                        },
-                        WinAction::Close => unsafe {
-                            PostMessageW(Some(*hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))
-                                .map_err(|e| map_win32_err(e, "PostMessageW(WM_CLOSE)"))?;
-                        },
+                        WinAction::Show => {
+                            // SAFETY: `ShowWindow` safely validates `*hwnd` in user32/win32k.
+                            unsafe {
+                                let _ = ShowWindow(*hwnd, SW_SHOW);
+                            }
+                        }
+                        WinAction::Hide => {
+                            // SAFETY: `ShowWindow` safely validates `*hwnd` in user32/win32k.
+                            unsafe {
+                                let _ = ShowWindow(*hwnd, SW_HIDE);
+                            }
+                        }
+                        WinAction::Min => {
+                            // SAFETY: `ShowWindow` safely validates `*hwnd` in user32/win32k.
+                            unsafe {
+                                let _ = ShowWindow(*hwnd, SW_MINIMIZE);
+                            }
+                        }
+                        WinAction::Max => {
+                            // SAFETY: `ShowWindow` safely validates `*hwnd` in user32/win32k.
+                            unsafe {
+                                let _ = ShowWindow(*hwnd, SW_SHOWMAXIMIZED);
+                            }
+                        }
+                        WinAction::Normal | WinAction::Activate => {
+                            // SAFETY: `ShowWindow` safely validates `*hwnd` in user32/win32k.
+                            unsafe {
+                                let _ = ShowWindow(*hwnd, SW_RESTORE);
+                            }
+                        }
+                        WinAction::Close => {
+                            // SAFETY: Posts asynchronous `WM_CLOSE` to `*hwnd`.
+                            unsafe {
+                                PostMessageW(Some(*hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))
+                                    .map_err(|e| map_win32_err(e, "PostMessageW(WM_CLOSE)"))?;
+                            }
+                        }
                         WinAction::SetText => {
                             if let Some(ref wide) = txt {
+                                // SAFETY: `wide` is a NUL-terminated UTF-16 buffer outliving the synchronous `SendMessageW` call.
                                 unsafe {
                                     let _ = SendMessageW(
                                         *hwnd,
@@ -692,6 +769,7 @@ impl CmdBackend for Win32CmdBackend {
                 })
             }
             ScriptCommand::Beep { freq_hz, duration_ms } => {
+                // SAFETY: Standard Win32 tone generation call with scalar frequency and duration parameters.
                 unsafe { Beep(*freq_hz, *duration_ms) }.map_err(|e| map_win32_err(e, "Beep"))?;
                 Ok(ScriptStepResult {
                     verb: "beep".to_string(),
@@ -731,6 +809,7 @@ impl CmdBackend for Win32CmdBackend {
                 let target_h = HSTRING::from(target.as_str());
                 let params_h = params.as_deref().map(HSTRING::from);
                 let dir_h = dir.as_deref().map(HSTRING::from);
+                // SAFETY: All `HSTRING` buffers remain alive for the duration of `ShellExecuteW`.
                 let hinst = unsafe {
                     ShellExecuteW(
                         None,
@@ -754,6 +833,7 @@ impl CmdBackend for Win32CmdBackend {
             ScriptCommand::Power { action } => {
                 match action {
                     PowerAction::LockWorkstation => {
+                        // SAFETY: Requests interactive session lock on the current workstation.
                         unsafe { LockWorkStation() }.map_err(|e| map_win32_err(e, "LockWorkStation"))?
                     }
                     PowerAction::Logoff { force } => {
@@ -761,6 +841,7 @@ impl CmdBackend for Win32CmdBackend {
                         if *force {
                             flags |= EWX_FORCE | EWX_FORCEIFHUNG;
                         }
+                        // SAFETY: Requests session logoff via `ExitWindowsEx` with validated flags.
                         unsafe { ExitWindowsEx(flags, SHTDN_REASON_MAJOR_OTHER) }
                             .map_err(|e| map_win32_err(e, "ExitWindowsEx(LOGOFF)"))?;
                     }
@@ -769,6 +850,7 @@ impl CmdBackend for Win32CmdBackend {
                         if *force {
                             flags |= EWX_FORCE | EWX_FORCEIFHUNG;
                         }
+                        // SAFETY: Requests system reboot via `ExitWindowsEx` with validated flags.
                         unsafe { ExitWindowsEx(flags, SHTDN_REASON_MAJOR_OTHER) }
                             .map_err(|e| map_win32_err(e, "ExitWindowsEx(REBOOT)"))?;
                     }
@@ -777,6 +859,7 @@ impl CmdBackend for Win32CmdBackend {
                         if *force {
                             flags |= EWX_FORCE | EWX_FORCEIFHUNG;
                         }
+                        // SAFETY: Requests system poweroff via `ExitWindowsEx` with validated flags.
                         unsafe { ExitWindowsEx(flags, SHTDN_REASON_MAJOR_OTHER) }
                             .map_err(|e| map_win32_err(e, "ExitWindowsEx(SHUTDOWN)"))?;
                     }
@@ -816,9 +899,11 @@ impl CmdBackend for Win32CmdBackend {
                 nShow: sw_from_window_state(profile.window_state).0,
                 ..Default::default()
             };
+            // SAFETY: `sei` and all referenced `HSTRING` buffers live on this stack frame; returned `hProcess` is wrapped in `OwnedHandle`.
             unsafe { ShellExecuteExW(&mut sei) }.map_err(|e| map_win32_err(e, "ShellExecuteExW(runas)"))?;
             let _proc_guard = OwnedHandle(sei.hProcess);
             let pid = if !sei.hProcess.is_invalid() {
+                // SAFETY: `sei.hProcess` is a valid process handle owned by `_proc_guard`.
                 unsafe {
                     let _ = SetPriorityClass(sei.hProcess, priority_flag(profile.priority_class));
                     if let Some(mask) = profile.affinity_mask {
@@ -864,6 +949,7 @@ impl CmdBackend for Win32CmdBackend {
             ..Default::default()
         };
         let mut pi = PROCESS_INFORMATION::default();
+        // SAFETY: `cmd_wide` is mutable NUL-terminated UTF-16 (`quote_windows_arg` quotes `exe_path`), `env_block` is double-NUL UTF-16 with `CREATE_UNICODE_ENVIRONMENT`, and output handles are wrapped in `OwnedHandle`.
         unsafe {
             CreateProcessW(
                 None,
@@ -884,6 +970,7 @@ impl CmdBackend for Win32CmdBackend {
         let _thread_guard = OwnedHandle(pi.hThread);
 
         if let Some(mask) = profile.affinity_mask {
+            // SAFETY: `pi.hProcess` is a valid process handle owned by `_proc_guard`.
             unsafe { SetProcessAffinityMask(pi.hProcess, mask) }
                 .map_err(|e| map_win32_err(e, "SetProcessAffinityMask"))?;
         }
@@ -902,6 +989,7 @@ impl CmdBackend for Win32CmdBackend {
     }
 
     fn list_candidate_processes(&self) -> WinctlResult<Vec<ProcessSummary>> {
+        // SAFETY: Captures a process snapshot via Toolhelp32; closed on drop by `OwnedHandle`.
         let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
             .map_err(|e| map_win32_err(e, "CreateToolhelp32Snapshot"))?;
         let _guard = OwnedHandle(snap);
@@ -912,7 +1000,9 @@ impl CmdBackend for Win32CmdBackend {
         };
         let mut out = Vec::new();
 
-        if unsafe { Process32FirstW(snap, &mut entry) }.is_ok() {
+        // SAFETY: `snap` is a valid snapshot handle and `entry.dwSize` is initialized to `size_of::<PROCESSENTRY32W>()`.
+        let first_ok = unsafe { Process32FirstW(snap, &mut entry) }.is_ok();
+        if first_ok {
             loop {
                 let nul = entry
                     .szExeFile
@@ -932,7 +1022,9 @@ impl CmdBackend for Win32CmdBackend {
                     threads: entry.cntThreads,
                     elevation_hint: hint,
                 });
-                if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
+                // SAFETY: Advances enumeration on valid `snap` into initialized `entry`.
+                let next_res = unsafe { Process32NextW(snap, &mut entry) };
+                if next_res.is_err() {
                     break;
                 }
             }
@@ -943,6 +1035,7 @@ impl CmdBackend for Win32CmdBackend {
 
     fn spawn_from_parent(&self, req: &FromProcessRequest) -> WinctlResult<FromProcessResult> {
         req.validate()?;
+        // SAFETY: Opens `req.parent_pid` with `PROCESS_CREATE_PROCESS`, closed on scope exit by `_parent_guard`.
         let parent_handle = unsafe {
             OpenProcess(
                 PROCESS_ACCESS_RIGHTS(PROCESS_CREATE_PROCESS_ACCESS),
@@ -960,6 +1053,7 @@ impl CmdBackend for Win32CmdBackend {
 
         let attr_guard = ProcAttrListGuard::new(1)?;
         let raw_parent: HANDLE = parent_handle;
+        // SAFETY: `raw_parent` lives on this stack frame until after `CreateProcessW` and `attr_guard` is dropped, satisfying `UpdateProcThreadAttribute`'s pointer lifetime contract.
         unsafe {
             UpdateProcThreadAttribute(
                 attr_guard.raw(),
@@ -982,11 +1076,13 @@ impl CmdBackend for Win32CmdBackend {
             flags |= CREATE_NEW_CONSOLE;
         }
 
+        // SAFETY: `STARTUPINFOEXW` is a plain-old-data C struct valid when zeroed.
         let mut si_ex: STARTUPINFOEXW = unsafe { zeroed() };
         si_ex.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
         si_ex.lpAttributeList = attr_guard.raw();
 
         let mut pi = PROCESS_INFORMATION::default();
+        // SAFETY: `si_ex` has `cb = size_of::<STARTUPINFOEXW>()` with `EXTENDED_STARTUPINFO_PRESENT`, `attr_guard` and `raw_parent` are alive, and returned handles are wrapped in `OwnedHandle`.
         unsafe {
             CreateProcessW(
                 None,
@@ -1016,25 +1112,34 @@ impl CmdBackend for Win32CmdBackend {
 
     fn list_scheduled_tasks(&self, folder_path: &str) -> WinctlResult<Vec<AtNowTaskInfo>> {
         let _com = ComApartmentGuard::init(true)?;
+        // SAFETY: COM is initialized via `_com`; instantiates `ITaskService`.
         let service: ITaskService = unsafe { CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER) }
             .map_err(|e| map_win32_err(e, "CoCreateInstance(TaskScheduler)"))?;
         let empty = OwnedVariant::empty();
+        // SAFETY: Connects to local Task Scheduler service using empty `VARIANT` arguments.
         unsafe { service.Connect(empty.as_ref(), empty.as_ref(), empty.as_ref(), empty.as_ref()) }
             .map_err(|e| map_win32_err(e, "ITaskService::Connect"))?;
 
+        // SAFETY: Queries Task Scheduler folder by valid `BSTR` path.
         let folder = unsafe { service.GetFolder(&BSTR::from(folder_path)) }
             .map_err(|e| map_win32_err(e, "ITaskService::GetFolder"))?;
+        // SAFETY: Enumerates registered tasks (including hidden tasks) in `folder`.
         let collection =
             unsafe { folder.GetTasks(TASK_ENUM_HIDDEN.0) }.map_err(|e| map_win32_err(e, "ITaskFolder::GetTasks"))?;
+        // SAFETY: Queries 1-based count of tasks in `collection`.
         let count = unsafe { collection.Count() }.map_err(|e| map_win32_err(e, "IRegisteredTaskCollection::Count"))?;
 
         let mut tasks = Vec::new();
         for idx in 1..=count {
             let v_idx = OwnedVariant::from_i32(idx);
+            // SAFETY: `v_idx` is a valid 1-based `VT_I4` variant within `1..=count`.
             let task: IRegisteredTask = unsafe { collection.get_Item(v_idx.as_ref()) }
                 .map_err(|e| map_win32_err(e, "IRegisteredTaskCollection::get_Item"))?;
+            // SAFETY: Read-only COM property getters on valid `IRegisteredTask`.
             let name = unsafe { task.Name() }.map(|b| b.to_string()).unwrap_or_default();
+            // SAFETY: Read-only COM property getter for task path.
             let path = unsafe { task.Path() }.map(|b| b.to_string()).unwrap_or_default();
+            // SAFETY: Read-only COM property getter for task state.
             let state_raw = unsafe { task.State() }.unwrap_or(TASK_STATE_READY);
             let state = match state_raw {
                 x if x == TASK_STATE_DISABLED => "Disabled",
@@ -1044,7 +1149,9 @@ impl CmdBackend for Win32CmdBackend {
                 _ => "Unknown",
             }
             .to_string();
+            // SAFETY: Read-only COM property getter for enabled flag.
             let enabled = unsafe { task.Enabled() }.map(|b| b != VARIANT_FALSE).unwrap_or(false);
+            // SAFETY: Read-only COM property getter for last task result code.
             let last_result = unsafe { task.LastTaskResult() }.unwrap_or(0);
             let command = extract_task_command(&task).unwrap_or_default();
             tasks.push(AtNowTaskInfo {
@@ -1064,20 +1171,26 @@ impl CmdBackend for Win32CmdBackend {
     fn schedule_task(&self, req: &AtNowTaskRequest) -> WinctlResult<AtNowScheduleResult> {
         req.validate()?;
         let _com = ComApartmentGuard::init(true)?;
+        // SAFETY: COM is initialized via `_com`; instantiates `ITaskService`.
         let service: ITaskService = unsafe { CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER) }
             .map_err(|e| map_win32_err(e, "CoCreateInstance(TaskScheduler)"))?;
         let empty = OwnedVariant::empty();
+        // SAFETY: Connects to local Task Scheduler service using empty `VARIANT` parameters.
         unsafe { service.Connect(empty.as_ref(), empty.as_ref(), empty.as_ref(), empty.as_ref()) }
             .map_err(|e| map_win32_err(e, "ITaskService::Connect"))?;
 
+        // SAFETY: Opens target task folder on connected `service`.
         let folder = unsafe { service.GetFolder(&BSTR::from(req.folder_path.as_str())) }
             .map_err(|e| map_win32_err(e, "ITaskService::GetFolder"))?;
+        // SAFETY: Creates blank `ITaskDefinition` COM object.
         let def: ITaskDefinition =
             unsafe { service.NewTask(0) }.map_err(|e| map_win32_err(e, "ITaskService::NewTask"))?;
 
+        // SAFETY: Accesses principal sub-object of `def`.
         let principal: IPrincipal =
             unsafe { def.Principal() }.map_err(|e| map_win32_err(e, "ITaskDefinition::Principal"))?;
         let logon_type = if req.run_as_system {
+            // SAFETY: Configures `SYSTEM` principal user ID via valid `BSTR`.
             unsafe { principal.SetUserId(&BSTR::from("SYSTEM")) }
                 .map_err(|e| map_win32_err(e, "IPrincipal::SetUserId(SYSTEM)"))?;
             TASK_LOGON_SERVICE_ACCOUNT
@@ -1086,6 +1199,7 @@ impl CmdBackend for Win32CmdBackend {
         } else {
             TASK_LOGON_S4U
         };
+        // SAFETY: Sets logon type and run level on valid `IPrincipal`.
         unsafe {
             principal
                 .SetLogonType(logon_type)
@@ -1100,12 +1214,15 @@ impl CmdBackend for Win32CmdBackend {
         }
 
         let start_boundary = req.run_at.resolve_start_boundary(Local::now())?;
+        // SAFETY: Accesses trigger collection on valid `def`.
         let triggers = unsafe { def.Triggers() }.map_err(|e| map_win32_err(e, "ITaskDefinition::Triggers"))?;
+        // SAFETY: Appends a new `TASK_TRIGGER_TIME` trigger to `triggers`.
         let trigger: ITrigger = unsafe { triggers.Create(TASK_TRIGGER_TIME) }
             .map_err(|e| map_win32_err(e, "ITriggerCollection::Create(TASK_TRIGGER_TIME)"))?;
         let time_trigger: ITimeTrigger = trigger
             .cast()
             .map_err(|e| map_win32_err(e, "ITrigger::cast<ITimeTrigger>"))?;
+        // SAFETY: Sets RFC3339 start boundary `BSTR` and enables `time_trigger`.
         unsafe {
             time_trigger
                 .SetStartBoundary(&BSTR::from(start_boundary.as_str()))
@@ -1115,12 +1232,15 @@ impl CmdBackend for Win32CmdBackend {
                 .map_err(|e| map_win32_err(e, "ITimeTrigger::SetEnabled"))?;
         }
 
+        // SAFETY: Accesses action collection on valid `def`.
         let actions = unsafe { def.Actions() }.map_err(|e| map_win32_err(e, "ITaskDefinition::Actions"))?;
+        // SAFETY: Appends a new `TASK_ACTION_EXEC` action to `actions`.
         let action: IAction = unsafe { actions.Create(TASK_ACTION_EXEC) }
             .map_err(|e| map_win32_err(e, "IActionCollection::Create(TASK_ACTION_EXEC)"))?;
         let exec: IExecAction = action
             .cast()
             .map_err(|e| map_win32_err(e, "IAction::cast<IExecAction>"))?;
+        // SAFETY: Populates executable path, optional arguments, and optional working directory on `IExecAction`.
         unsafe {
             exec.SetPath(&BSTR::from(req.command.as_str()))
                 .map_err(|e| map_win32_err(e, "IExecAction::SetPath"))?;
@@ -1134,6 +1254,7 @@ impl CmdBackend for Win32CmdBackend {
             }
         }
 
+        // SAFETY: Registers `def` in `folder` with valid `BSTR` task name and empty optional `VARIANT` credentials.
         let registered = unsafe {
             folder.RegisterTaskDefinition(
                 &BSTR::from(req.task_name.as_str()),
@@ -1147,7 +1268,9 @@ impl CmdBackend for Win32CmdBackend {
         }
         .map_err(|e| map_win32_err(e, "ITaskFolder::RegisterTaskDefinition"))?;
 
-        let state = match unsafe { registered.State() } {
+        // SAFETY: Queries state of newly registered task.
+        let reg_state = unsafe { registered.State() };
+        let state = match reg_state {
             Ok(s) if s == TASK_STATE_READY => "Ready".to_string(),
             Ok(s) if s == TASK_STATE_RUNNING => "Running".to_string(),
             Ok(s) if s == TASK_STATE_QUEUED => "Queued".to_string(),
@@ -1164,14 +1287,18 @@ impl CmdBackend for Win32CmdBackend {
 
     fn delete_scheduled_task(&self, folder_path: &str, task_name: &str) -> WinctlResult<()> {
         let _com = ComApartmentGuard::init(true)?;
+        // SAFETY: COM is initialized via `_com`; instantiates `ITaskService`.
         let service: ITaskService = unsafe { CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER) }
             .map_err(|e| map_win32_err(e, "CoCreateInstance(TaskScheduler)"))?;
         let empty = OwnedVariant::empty();
+        // SAFETY: Connects to local Task Scheduler service.
         unsafe { service.Connect(empty.as_ref(), empty.as_ref(), empty.as_ref(), empty.as_ref()) }
             .map_err(|e| map_win32_err(e, "ITaskService::Connect"))?;
 
+        // SAFETY: Opens target task folder by `BSTR` path.
         let folder = unsafe { service.GetFolder(&BSTR::from(folder_path)) }
             .map_err(|e| map_win32_err(e, "ITaskService::GetFolder"))?;
+        // SAFETY: Deletes named task in `folder`.
         unsafe { folder.DeleteTask(&BSTR::from(task_name), 0) }
             .map_err(|e| map_win32_err(e, "ITaskFolder::DeleteTask"))?;
         Ok(())
@@ -1179,6 +1306,7 @@ impl CmdBackend for Win32CmdBackend {
 }
 
 fn wait_and_read_exit_code(handle: HANDLE) -> Option<u32> {
+    // SAFETY: `handle` is a valid live process handle owned by caller's `OwnedHandle`.
     unsafe {
         let _ = WaitForSingleObject(handle, INFINITE);
         let mut code = 0u32;
@@ -1191,13 +1319,18 @@ fn wait_and_read_exit_code(handle: HANDLE) -> Option<u32> {
 }
 
 fn extract_task_command(task: &IRegisteredTask) -> Option<String> {
-    let def = unsafe { task.Definition().ok()? };
-    let actions = unsafe { def.Actions().ok()? };
-    let first = unsafe { actions.get_Item(1).ok()? };
+    // SAFETY: Read-only COM navigation across `IRegisteredTask` -> `ITaskDefinition` -> `IActionCollection` -> `IExecAction`.
+    let def = unsafe { task.Definition() }.ok()?;
+    // SAFETY: Queries action collection from valid `def`.
+    let actions = unsafe { def.Actions() }.ok()?;
+    // SAFETY: Queries 1-based first action item if present.
+    let first = unsafe { actions.get_Item(1) }.ok()?;
     let exec: IExecAction = first.cast().ok()?;
     let mut path_bstr = BSTR::new();
-    unsafe { exec.Path(&mut path_bstr).ok()? };
+    // SAFETY: `path_bstr` is a valid stack `BSTR` out-pointer.
+    unsafe { exec.Path(&mut path_bstr) }.ok()?;
     let mut args_bstr = BSTR::new();
+    // SAFETY: `args_bstr` is a valid stack `BSTR` out-pointer.
     let _ = unsafe { exec.Arguments(&mut args_bstr) };
     let path_s = path_bstr.to_string();
     let args_s = args_bstr.to_string();
@@ -1319,9 +1452,13 @@ struct EnumWindowsState {
     hwnds: Vec<HWND>,
 }
 
+// SAFETY: Win32 `WNDENUMPROC` callback invoked synchronously during `EnumWindows` with `lparam` pointing to `EnumWindowsState`.
 unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: `lparam.0` points to `state` on `enumerate_top_level_windows`'s stack frame.
     let state = unsafe { &mut *(lparam.0 as *mut EnumWindowsState) };
-    if !state.only_visible || unsafe { IsWindowVisible(hwnd) }.as_bool() {
+    // SAFETY: Read-only visibility query on `hwnd`.
+    let is_vis = unsafe { IsWindowVisible(hwnd) }.as_bool();
+    if !state.only_visible || is_vis {
         state.hwnds.push(hwnd);
     }
     BOOL::from(true)
@@ -1333,7 +1470,9 @@ fn enumerate_top_level_windows(only_visible: bool) -> WinctlResult<Vec<HWND>> {
         hwnds: Vec::new(),
     };
     let lparam = LPARAM((&mut state as *mut EnumWindowsState) as isize);
+    // SAFETY: Resets thread-local Win32 error prior to `EnumWindows`.
     unsafe { SetLastError(ERROR_SUCCESS) };
+    // SAFETY: `state` outlives the synchronous `EnumWindows` call.
     unsafe { EnumWindows(Some(enum_windows_proc), lparam) }.map_err(|e| map_win32_err(e, "EnumWindows"))?;
     Ok(state.hwnds)
 }

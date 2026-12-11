@@ -58,6 +58,7 @@ struct OwnedHKey(HKEY);
 impl Drop for OwnedHKey {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
+            // SAFETY: `self.0` is an owned registry key handle opened via `RegOpenKeyExW` and closed once on drop.
             unsafe {
                 let _ = RegCloseKey(self.0);
             }
@@ -70,6 +71,7 @@ struct OwnedPhysicalMonitors(Vec<PHYSICAL_MONITOR>);
 impl Drop for OwnedPhysicalMonitors {
     fn drop(&mut self) {
         if !self.0.is_empty() {
+            // SAFETY: `self.0` holds physical monitor handles acquired via `GetPhysicalMonitorsFromHMONITOR`.
             unsafe {
                 let _ = DestroyPhysicalMonitors(&self.0);
             }
@@ -171,12 +173,18 @@ fn query_ccd_source_to_target() -> HashMap<String, CcdTargetMeta> {
     let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> = Vec::new();
 
     for _ in 0..3 {
+        // SAFETY: `num_paths` and `num_modes` are valid stack `u32` out-pointers.
         let st = unsafe { GetDisplayConfigBufferSizes(flags, &mut num_paths, &mut num_modes) };
         if st != ERROR_SUCCESS || num_paths == 0 {
             return map;
         }
-        paths.resize(num_paths as usize, unsafe { zeroed() });
-        modes.resize(num_modes as usize, unsafe { zeroed() });
+        // SAFETY: `DISPLAYCONFIG_PATH_INFO` is a plain-old-data C struct valid when zeroed.
+        let zero_path: DISPLAYCONFIG_PATH_INFO = unsafe { zeroed() };
+        paths.resize(num_paths as usize, zero_path);
+        // SAFETY: `DISPLAYCONFIG_MODE_INFO` is a plain-old-data C struct valid when zeroed.
+        let zero_mode: DISPLAYCONFIG_MODE_INFO = unsafe { zeroed() };
+        modes.resize(num_modes as usize, zero_mode);
+        // SAFETY: `paths` and `modes` were resized to `num_paths` and `num_modes` elements respectively.
         let qst = unsafe {
             QueryDisplayConfig(
                 flags,
@@ -197,12 +205,15 @@ fn query_ccd_source_to_target() -> HashMap<String, CcdTargetMeta> {
     }
 
     for path in &paths {
+        // SAFETY: `DISPLAYCONFIG_SOURCE_DEVICE_NAME` is a plain-old-data C struct valid when zeroed.
         let mut src_name: DISPLAYCONFIG_SOURCE_DEVICE_NAME = unsafe { zeroed() };
         src_name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
         src_name.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
         src_name.header.adapterId = path.sourceInfo.adapterId;
         src_name.header.id = path.sourceInfo.id;
-        if unsafe { DisplayConfigGetDeviceInfo(&mut src_name.header) } != ERROR_SUCCESS.0 as i32 {
+        // SAFETY: `src_name.header` specifies exact struct type and byte size of `src_name`.
+        let src_rc = unsafe { DisplayConfigGetDeviceInfo(&mut src_name.header) };
+        if src_rc != ERROR_SUCCESS.0 as i32 {
             continue;
         }
         let gdi_name = utf16_cstr(&src_name.viewGdiDeviceName);
@@ -210,12 +221,15 @@ fn query_ccd_source_to_target() -> HashMap<String, CcdTargetMeta> {
             continue;
         }
 
+        // SAFETY: `DISPLAYCONFIG_TARGET_DEVICE_NAME` is a plain-old-data C struct valid when zeroed.
         let mut tgt_name: DISPLAYCONFIG_TARGET_DEVICE_NAME = unsafe { zeroed() };
         tgt_name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
         tgt_name.header.size = size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
         tgt_name.header.adapterId = path.targetInfo.adapterId;
         tgt_name.header.id = path.targetInfo.id;
-        if unsafe { DisplayConfigGetDeviceInfo(&mut tgt_name.header) } != ERROR_SUCCESS.0 as i32 {
+        // SAFETY: `tgt_name.header` specifies exact struct type and byte size of `tgt_name`.
+        let tgt_rc = unsafe { DisplayConfigGetDeviceInfo(&mut tgt_name.header) };
+        if tgt_rc != ERROR_SUCCESS.0 as i32 {
             continue;
         }
 
@@ -238,24 +252,30 @@ struct EnumMonEntry {
     scale_pct: u32,
 }
 
+// SAFETY: GDI `MONITORENUMPROC` callback invoked synchronously by `EnumDisplayMonitors` with `lparam` pointing to `list`.
 unsafe extern "system" fn collect_hmonitors_proc(hmon: HMONITOR, _hdc: HDC, _rect: *mut RECT, lparam: LPARAM) -> BOOL {
     let vec_ptr = lparam.0 as *mut Vec<EnumMonEntry>;
     if vec_ptr.is_null() {
         return BOOL(0);
     }
+    // SAFETY: `MONITORINFOEXW` is a plain-old-data C struct valid when zeroed.
     let mut mi_ex: MONITORINFOEXW = unsafe { zeroed() };
     mi_ex.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-    if unsafe { GetMonitorInfoW(hmon, (&raw mut mi_ex).cast::<MONITORINFO>()) }.as_bool() {
+    // SAFETY: `mi_ex` begins with `MONITORINFO` whose `cbSize` is set to `size_of::<MONITORINFOEXW>()`.
+    let got_info = unsafe { GetMonitorInfoW(hmon, (&raw mut mi_ex).cast::<MONITORINFO>()) }.as_bool();
+    if got_info {
         let device_name = utf16_cstr(&mi_ex.szDevice);
         let primary_hint = (mi_ex.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0;
         let mut dpi_x = 96u32;
         let mut dpi_y = 96u32;
-        let scale_pct =
-            if unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_ok() && dpi_x > 0 {
-                ((dpi_x as f32 / 96.0) * 100.0).round() as u32
-            } else {
-                100
-            };
+        // SAFETY: `dpi_x` and `dpi_y` are valid stack `u32` out-pointers for `hmon`.
+        let dpi_ok = unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_ok();
+        let scale_pct = if dpi_ok && dpi_x > 0 {
+            ((dpi_x as f32 / 96.0) * 100.0).round() as u32
+        } else {
+            100
+        };
+        // SAFETY: `vec_ptr` points to `list` on `enumerate_hmonitors`'s stack frame and is accessed synchronously.
         let list = unsafe { &mut *vec_ptr };
         list.push(EnumMonEntry {
             hmonitor: hmon.0 as isize,
@@ -269,6 +289,7 @@ unsafe extern "system" fn collect_hmonitors_proc(hmon: HMONITOR, _hdc: HDC, _rec
 
 fn enumerate_hmonitors() -> Vec<EnumMonEntry> {
     let mut list: Vec<EnumMonEntry> = Vec::new();
+    // SAFETY: `list` outlives the synchronous `EnumDisplayMonitors` enumeration.
     unsafe {
         let _ = EnumDisplayMonitors(
             None,
@@ -300,8 +321,10 @@ fn extract_pnp_id_from_device_path(path: &str) -> Option<String> {
 
 fn current_devmode_for_device(device_name: &str) -> WinctlResult<DEVMODEW> {
     let dev_h = HSTRING::from(device_name);
+    // SAFETY: `DEVMODEW` is a plain-old-data C struct valid when zeroed.
     let mut dm: DEVMODEW = unsafe { zeroed() };
     dm.dmSize = size_of::<DEVMODEW>() as u16;
+    // SAFETY: `dev_h` is NUL-terminated UTF-16 and `dm` has `dmSize` properly initialized.
     let ok = unsafe {
         EnumDisplaySettingsExW(
             PCWSTR(dev_h.as_ptr()),
@@ -322,12 +345,14 @@ fn query_reg_binary_opt(hkey: HKEY, value_name: &str) -> Option<Vec<u8>> {
     let name_h = HSTRING::from(value_name);
     let mut reg_type = REG_VALUE_TYPE(0);
     let mut byte_len = 0u32;
+    // SAFETY: Queries required byte size and type of `name_h` under valid `hkey`.
     let st = unsafe { RegQueryValueExW(hkey, &name_h, None, Some(&mut reg_type), None, Some(&mut byte_len)) };
     if st != ERROR_SUCCESS || reg_type != REG_BINARY || byte_len == 0 {
         return None;
     }
     let mut buf = vec![0u8; byte_len as usize];
-    if unsafe {
+    // SAFETY: `buf` is allocated with `byte_len` bytes matching `byte_len` passed to `RegQueryValueExW`.
+    let read_st = unsafe {
         RegQueryValueExW(
             hkey,
             &name_h,
@@ -336,8 +361,8 @@ fn query_reg_binary_opt(hkey: HKEY, value_name: &str) -> Option<Vec<u8>> {
             Some(buf.as_mut_ptr()),
             Some(&mut byte_len),
         )
-    } != ERROR_SUCCESS
-    {
+    };
+    if read_st != ERROR_SUCCESS {
         return None;
     }
     buf.truncate(byte_len as usize);
@@ -350,6 +375,7 @@ fn enum_reg_subkeys(hkey: HKEY) -> Vec<String> {
     loop {
         let mut buf = vec![0u16; 256];
         let mut len = buf.len() as u32;
+        // SAFETY: `hkey` is open and `buf` has capacity `len` (256 UTF-16 code units).
         let st = unsafe {
             RegEnumKeyExW(
                 hkey,
@@ -383,9 +409,12 @@ fn active_display_interface_paths() -> HashSet<String> {
     }
     let mut dev_idx = 0u32;
     loop {
+        // SAFETY: `DISPLAY_DEVICEW` is a plain-old-data C struct valid when zeroed.
         let mut dd: DISPLAY_DEVICEW = unsafe { zeroed() };
         dd.cb = size_of::<DISPLAY_DEVICEW>() as u32;
-        if !unsafe { EnumDisplayDevicesW(PCWSTR::null(), dev_idx, &mut dd, 0) }.as_bool() {
+        // SAFETY: `dd.cb` is initialized to `size_of::<DISPLAY_DEVICEW>()` for display adapter enumeration.
+        let has_dev = unsafe { EnumDisplayDevicesW(PCWSTR::null(), dev_idx, &mut dd, 0) }.as_bool();
+        if !has_dev {
             break;
         }
         dev_idx += 1;
@@ -397,9 +426,11 @@ fn active_display_interface_paths() -> HashSet<String> {
         let adapter_h = HSTRING::from(adapter_name.as_str());
         let mut mon_idx = 0u32;
         loop {
+            // SAFETY: `DISPLAY_DEVICEW` is a plain-old-data C struct valid when zeroed.
             let mut mdd: DISPLAY_DEVICEW = unsafe { zeroed() };
             mdd.cb = size_of::<DISPLAY_DEVICEW>() as u32;
-            if !unsafe {
+            // SAFETY: `adapter_h` is NUL-terminated UTF-16 and `mdd.cb` is initialized.
+            let has_mon = unsafe {
                 EnumDisplayDevicesW(
                     PCWSTR(adapter_h.as_ptr()),
                     mon_idx,
@@ -407,8 +438,8 @@ fn active_display_interface_paths() -> HashSet<String> {
                     EDD_GET_DEVICE_INTERFACE_NAME,
                 )
             }
-            .as_bool()
-            {
+            .as_bool();
+            if !has_mon {
                 break;
             }
             mon_idx += 1;
@@ -431,9 +462,12 @@ impl DisplayBackend for Win32DisplayBackend {
         let mut idx = 0u32;
 
         loop {
+            // SAFETY: `DISPLAY_DEVICEW` is a plain-old-data C struct valid when zeroed.
             let mut dd: DISPLAY_DEVICEW = unsafe { zeroed() };
             dd.cb = size_of::<DISPLAY_DEVICEW>() as u32;
-            if !unsafe { EnumDisplayDevicesW(PCWSTR::null(), idx, &mut dd, 0) }.as_bool() {
+            // SAFETY: `dd.cb` is initialized to `size_of::<DISPLAY_DEVICEW>()`.
+            let has_adapter = unsafe { EnumDisplayDevicesW(PCWSTR::null(), idx, &mut dd, 0) }.as_bool();
+            if !has_adapter {
                 break;
             }
             idx += 1;
@@ -451,8 +485,10 @@ impl DisplayBackend for Win32DisplayBackend {
             let primary_flag = (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE).0 != 0;
 
             let dev_h = HSTRING::from(device_name.as_str());
+            // SAFETY: `DISPLAY_DEVICEW` is a plain-old-data C struct valid when zeroed.
             let mut mon_dd: DISPLAY_DEVICEW = unsafe { zeroed() };
             mon_dd.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+            // SAFETY: `dev_h` is NUL-terminated UTF-16 and `mon_dd.cb` is initialized.
             let has_mon =
                 unsafe { EnumDisplayDevicesW(PCWSTR(dev_h.as_ptr()), 0, &mut mon_dd, EDD_GET_DEVICE_INTERFACE_NAME) }
                     .as_bool();
@@ -480,8 +516,10 @@ impl DisplayBackend for Win32DisplayBackend {
             let monitor_id =
                 extract_pnp_id_from_device_path(&device_interface_id).unwrap_or_else(|| utf16_cstr(&dd.DeviceID));
 
+            // SAFETY: `DEVMODEW` is a plain-old-data C struct valid when zeroed.
             let mut dm: DEVMODEW = unsafe { zeroed() };
             dm.dmSize = size_of::<DEVMODEW>() as u16;
+            // SAFETY: `dev_h` is NUL-terminated UTF-16 and `dm.dmSize` is initialized.
             let has_mode = unsafe {
                 EnumDisplaySettingsExW(
                     PCWSTR(dev_h.as_ptr()),
@@ -493,7 +531,9 @@ impl DisplayBackend for Win32DisplayBackend {
             .as_bool();
 
             let (width, height, pos_x, pos_y, orientation, bpp, refresh_hz) = if has_mode {
+                // SAFETY: Display `DEVMODEW` populated by `EnumDisplaySettingsExW` uses the `Anonymous2` display union arm.
                 let pos = unsafe { dm.Anonymous1.Anonymous2.dmPosition };
+                // SAFETY: Display `DEVMODEW` populated by `EnumDisplaySettingsExW` uses the `Anonymous2` orientation field.
                 let ori = unsafe { dm.Anonymous1.Anonymous2.dmDisplayOrientation };
                 (
                     dm.dmPelsWidth,
@@ -577,11 +617,13 @@ impl DisplayBackend for Win32DisplayBackend {
                         if m.device_name.eq_ignore_ascii_case(&target_device_name) {
                             flags |= CDS_SET_PRIMARY;
                         }
+                        // SAFETY: Stages registry `DEVMODEW` update for `dev_h` without resetting display mode yet.
                         let rc =
                             unsafe { ChangeDisplaySettingsExW(PCWSTR(dev_h.as_ptr()), Some(&dm), None, flags, None) };
                         map_disp_change(rc, "ChangeDisplaySettingsExW(SetPrimary stage)")
                     },
                     |_| {
+                        // SAFETY: Commits all previously staged `CDS_NORESET` display changes atomically.
                         let commit = unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None) };
                         map_disp_change(commit, "ChangeDisplaySettingsExW(SetPrimary commit)")
                     },
@@ -597,9 +639,11 @@ impl DisplayBackend for Win32DisplayBackend {
                 let idx = resolve_monitor_index(&monitors, target)?;
                 let m = &monitors[idx];
                 let dev_h = HSTRING::from(m.device_name.as_str());
+                // SAFETY: `DEVMODEW` is a plain-old-data C struct valid when zeroed.
                 let mut dm: DEVMODEW = unsafe { zeroed() };
                 dm.dmSize = size_of::<DEVMODEW>() as u16;
-                if !unsafe {
+                // SAFETY: Queries current display settings for `dev_h` into initialized `dm`.
+                let cur_ok = unsafe {
                     EnumDisplaySettingsExW(
                         PCWSTR(dev_h.as_ptr()),
                         ENUM_CURRENT_SETTINGS,
@@ -607,8 +651,9 @@ impl DisplayBackend for Win32DisplayBackend {
                         ENUM_DISPLAY_SETTINGS_FLAGS(0),
                     )
                 }
-                .as_bool()
-                {
+                .as_bool();
+                if !cur_ok {
+                    // SAFETY: Falls back to registry-stored display settings for `dev_h` into initialized `dm`.
                     let _ = unsafe {
                         EnumDisplaySettingsExW(
                             PCWSTR(dev_h.as_ptr()),
@@ -623,9 +668,11 @@ impl DisplayBackend for Win32DisplayBackend {
                     dm.dmPelsHeight = if m.height > 0 { m.height } else { 1080 };
                 }
                 dm.dmFields |= DM_PELSWIDTH | DM_PELSHEIGHT | DM_POSITION;
+                // SAFETY: Dry-tests `dm` with `CDS_TEST` before applying.
                 let test_rc =
                     unsafe { ChangeDisplaySettingsExW(PCWSTR(dev_h.as_ptr()), Some(&dm), None, CDS_TEST, None) };
                 let _ = map_disp_change(test_rc, "ChangeDisplaySettingsExW(Enable test)")?;
+                // SAFETY: Applies validated `dm` to `dev_h`.
                 let apply_rc = unsafe {
                     ChangeDisplaySettingsExW(
                         PCWSTR(dev_h.as_ptr()),
@@ -652,11 +699,13 @@ impl DisplayBackend for Win32DisplayBackend {
                     ));
                 }
                 let dev_h = HSTRING::from(m.device_name.as_str());
+                // SAFETY: `DEVMODEW` is a plain-old-data C struct valid when zeroed.
                 let mut dm: DEVMODEW = unsafe { zeroed() };
                 dm.dmSize = size_of::<DEVMODEW>() as u16;
                 dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_POSITION;
                 dm.dmPelsWidth = 0;
                 dm.dmPelsHeight = 0;
+                // SAFETY: Detaches `dev_h` from desktop by applying 0x0 `DEVMODEW`.
                 let apply_rc = unsafe {
                     ChangeDisplaySettingsExW(
                         PCWSTR(dev_h.as_ptr()),
@@ -680,9 +729,11 @@ impl DisplayBackend for Win32DisplayBackend {
                 let mut dm = current_devmode_for_device(&m.device_name)?;
                 dm.dmFields |= DM_POSITION;
                 dm.Anonymous1.Anonymous2.dmPosition = POINTL { x: *x, y: *y };
+                // SAFETY: Dry-tests `dm` position change via `CDS_TEST`.
                 let test_rc =
                     unsafe { ChangeDisplaySettingsExW(PCWSTR(dev_h.as_ptr()), Some(&dm), None, CDS_TEST, None) };
                 let _ = map_disp_change(test_rc, "ChangeDisplaySettingsExW(Move test)")?;
+                // SAFETY: Applies validated `dm` position change to `dev_h`.
                 let apply_rc = unsafe {
                     ChangeDisplaySettingsExW(
                         PCWSTR(dev_h.as_ptr()),
@@ -721,9 +772,11 @@ impl DisplayBackend for Win32DisplayBackend {
                     dm.dmFields |= DM_BITSPERPEL;
                     dm.dmBitsPerPel = *bits;
                 }
+                // SAFETY: Dry-tests `dm` resolution change via `CDS_TEST`.
                 let test_rc =
                     unsafe { ChangeDisplaySettingsExW(PCWSTR(dev_h.as_ptr()), Some(&dm), None, CDS_TEST, None) };
                 let _ = map_disp_change(test_rc, "ChangeDisplaySettingsExW(SetResolution test)")?;
+                // SAFETY: Applies validated `dm` resolution change to `dev_h`.
                 let apply_rc = unsafe {
                     ChangeDisplaySettingsExW(
                         PCWSTR(dev_h.as_ptr()),
@@ -745,6 +798,7 @@ impl DisplayBackend for Win32DisplayBackend {
                 let m = &monitors[idx];
                 let dev_h = HSTRING::from(m.device_name.as_str());
                 let mut dm = current_devmode_for_device(&m.device_name)?;
+                // SAFETY: Display `DEVMODEW` returned by `current_devmode_for_device` has `Anonymous2` populated.
                 let old_ori = orientation_from_dmdo(unsafe { dm.Anonymous1.Anonymous2.dmDisplayOrientation });
                 if old_ori.is_portrait_rotated() != orientation.is_portrait_rotated() {
                     std::mem::swap(&mut dm.dmPelsWidth, &mut dm.dmPelsHeight);
@@ -752,9 +806,11 @@ impl DisplayBackend for Win32DisplayBackend {
                 }
                 dm.dmFields |= DM_DISPLAYORIENTATION;
                 dm.Anonymous1.Anonymous2.dmDisplayOrientation = dmdo_from_orientation(*orientation);
+                // SAFETY: Dry-tests `dm` orientation change via `CDS_TEST`.
                 let test_rc =
                     unsafe { ChangeDisplaySettingsExW(PCWSTR(dev_h.as_ptr()), Some(&dm), None, CDS_TEST, None) };
                 let _ = map_disp_change(test_rc, "ChangeDisplaySettingsExW(SetOrientation test)")?;
+                // SAFETY: Applies validated `dm` orientation change to `dev_h`.
                 let apply_rc = unsafe {
                     ChangeDisplaySettingsExW(
                         PCWSTR(dev_h.as_ptr()),
@@ -790,6 +846,7 @@ impl DisplayBackend for Win32DisplayBackend {
                     &profile.monitors,
                     |_, _, entry| stage_monitor_entry_win32(entry, "ChangeDisplaySettingsExW(LoadConfig stage)"),
                     |_| {
+                        // SAFETY: Commits all staged `LoadConfig` display settings atomically.
                         let commit = unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None) };
                         map_disp_change(commit, "ChangeDisplaySettingsExW(LoadConfig commit)")
                     },
@@ -816,6 +873,7 @@ impl DisplayBackend for Win32DisplayBackend {
     fn list_edid_records(&self) -> WinctlResult<Vec<RawEdidEntry>> {
         let root_h = HSTRING::from(DISPLAY_ENUM_ROOT);
         let mut root_key = HKEY::default();
+        // SAFETY: Opens `HKLM\SYSTEM\CurrentControlSet\Enum\DISPLAY` read-only into `root_key`, closed by `OwnedHKey`.
         let st = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, &root_h, None, KEY_READ, &mut root_key) };
         if st == ERROR_FILE_NOT_FOUND || st == ERROR_NOT_FOUND {
             return Ok(Vec::new());
@@ -831,7 +889,9 @@ impl DisplayBackend for Win32DisplayBackend {
         for monitor_id in enum_reg_subkeys(root_key) {
             let mon_h = HSTRING::from(monitor_id.as_str());
             let mut mon_key = HKEY::default();
-            if unsafe { RegOpenKeyExW(root_key, &mon_h, None, KEY_READ, &mut mon_key) } != ERROR_SUCCESS {
+            // SAFETY: Opens child subkey `mon_h` under valid `root_key` with `KEY_READ`.
+            let open_mon = unsafe { RegOpenKeyExW(root_key, &mon_h, None, KEY_READ, &mut mon_key) };
+            if open_mon != ERROR_SUCCESS {
                 continue;
             }
             let _mon_guard = OwnedHKey(mon_key);
@@ -840,7 +900,9 @@ impl DisplayBackend for Win32DisplayBackend {
                 let dp_subpath = format!("{instance_id}\\Device Parameters");
                 let dp_h = HSTRING::from(dp_subpath.as_str());
                 let mut dp_key = HKEY::default();
-                if unsafe { RegOpenKeyExW(mon_key, &dp_h, None, KEY_READ, &mut dp_key) } != ERROR_SUCCESS {
+                // SAFETY: Opens `Device Parameters` subkey under valid `mon_key` with `KEY_READ`.
+                let open_dp = unsafe { RegOpenKeyExW(mon_key, &dp_h, None, KEY_READ, &mut dp_key) };
+                if open_dp != ERROR_SUCCESS {
                     continue;
                 }
                 let _dp_guard = OwnedHKey(dp_key);
@@ -908,11 +970,15 @@ impl DisplayBackend for Win32DisplayBackend {
 
             let hmonitor = HMONITOR(hm.hmonitor as *mut c_void);
             let mut count = 0u32;
-            if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(hmonitor, &mut count) }.is_err() || count == 0 {
+            // SAFETY: Queries physical monitor count for `hmonitor` into stack `count`.
+            let count_res = unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(hmonitor, &mut count) };
+            if count_res.is_err() || count == 0 {
                 continue;
             }
             let mut phys = vec![PHYSICAL_MONITOR::default(); count as usize];
-            if unsafe { GetPhysicalMonitorsFromHMONITOR(hmonitor, &mut phys) }.is_err() {
+            // SAFETY: `phys` has length `count` as required by `GetPhysicalMonitorsFromHMONITOR`; destroyed by `OwnedPhysicalMonitors`.
+            let get_res = unsafe { GetPhysicalMonitorsFromHMONITOR(hmonitor, &mut phys) };
+            if get_res.is_err() {
                 continue;
             }
             let _guard = OwnedPhysicalMonitors(phys.clone());
@@ -924,18 +990,21 @@ impl DisplayBackend for Win32DisplayBackend {
                 let mon_name = if friendly.is_empty() { desc } else { friendly.clone() };
 
                 let mut cap_len = 0u32;
-                let capabilities_raw =
-                    if unsafe { GetCapabilitiesStringLength(hphys, &mut cap_len) } != 0 && cap_len > 1 {
-                        let mut buf = vec![0u8; cap_len as usize];
-                        if unsafe { CapabilitiesRequestAndCapabilitiesReply(hphys, &mut buf) } != 0 {
-                            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-                            Some(String::from_utf8_lossy(&buf[..end]).to_string())
-                        } else {
-                            None
-                        }
+                // SAFETY: Queries DDC/CI capabilities string length for valid physical monitor handle `hphys`.
+                let has_cap_len = unsafe { GetCapabilitiesStringLength(hphys, &mut cap_len) } != 0 && cap_len > 1;
+                let capabilities_raw = if has_cap_len {
+                    let mut buf = vec![0u8; cap_len as usize];
+                    // SAFETY: `buf` has length `cap_len` returned by `GetCapabilitiesStringLength`.
+                    let got_caps = unsafe { CapabilitiesRequestAndCapabilitiesReply(hphys, &mut buf) } != 0;
+                    if got_caps {
+                        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                        Some(String::from_utf8_lossy(&buf[..end]).to_string())
                     } else {
                         None
-                    };
+                    }
+                } else {
+                    None
+                };
 
                 let parsed_caps = capabilities_raw
                     .as_deref()
@@ -958,9 +1027,11 @@ impl DisplayBackend for Win32DisplayBackend {
                     let mut vct = MC_VCP_CODE_TYPE(0);
                     let mut cur = 0u32;
                     let mut max = 0u32;
-                    if unsafe { GetVCPFeatureAndVCPFeatureReply(hphys, code, Some(&mut vct), &mut cur, Some(&mut max)) }
-                        != 0
-                    {
+                    // SAFETY: Reads VCP feature `code` on valid `hphys` into stack out-pointers `vct`, `cur`, and `max`.
+                    let vcp_ok = unsafe {
+                        GetVCPFeatureAndVCPFeatureReply(hphys, code, Some(&mut vct), &mut cur, Some(&mut max))
+                    } != 0;
+                    if vcp_ok {
                         let dict = vcp_code_info(code);
                         let possible = parsed_caps
                             .as_ref()
@@ -1024,12 +1095,14 @@ impl DisplayBackend for Win32DisplayBackend {
 
             let hmonitor = HMONITOR(hm.hmonitor as *mut c_void);
             let mut count = 0u32;
+            // SAFETY: Queries physical monitor count for `hmonitor` into stack `count`.
             unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(hmonitor, &mut count) }
                 .map_err(|e| map_win32_err(e, "GetNumberOfPhysicalMonitorsFromHMONITOR"))?;
             if count == 0 {
                 continue;
             }
             let mut phys = vec![PHYSICAL_MONITOR::default(); count as usize];
+            // SAFETY: `phys` has length `count` and handles are destroyed by `OwnedPhysicalMonitors`.
             unsafe { GetPhysicalMonitorsFromHMONITOR(hmonitor, &mut phys) }
                 .map_err(|e| map_win32_err(e, "GetPhysicalMonitorsFromHMONITOR"))?;
             let _guard = OwnedPhysicalMonitors(phys.clone());
@@ -1037,14 +1110,14 @@ impl DisplayBackend for Win32DisplayBackend {
             if let Some(pm) = phys.first() {
                 let hphys = pm.hPhysicalMonitor;
                 let mut prev = 0u32;
-                let prev_opt =
-                    if unsafe { GetVCPFeatureAndVCPFeatureReply(hphys, req.vcp_code, None, &mut prev, None) } != 0 {
-                        Some(prev)
-                    } else {
-                        None
-                    };
+                // SAFETY: Queries previous value of `req.vcp_code` on valid `hphys` into stack `prev`.
+                let prev_ok =
+                    unsafe { GetVCPFeatureAndVCPFeatureReply(hphys, req.vcp_code, None, &mut prev, None) } != 0;
+                let prev_opt = if prev_ok { Some(prev) } else { None };
 
-                if unsafe { SetVCPFeature(hphys, req.vcp_code, req.value) } == 0 {
+                // SAFETY: Sends DDC/CI VCP write command `(req.vcp_code, req.value)` to valid `hphys`.
+                let set_rc = unsafe { SetVCPFeature(hphys, req.vcp_code, req.value) };
+                if set_rc == 0 {
                     let err = windows::core::Error::from_thread();
                     return Err(WinctlError::HardwareUnavailable(format!(
                         "SetVCPFeature({:#04X}, {}) failed on '{}': {}",
@@ -1082,6 +1155,7 @@ impl DisplayBackend for Win32DisplayBackend {
 fn stage_monitor_entry_win32(entry: &MonitorConfigEntry, context: &str) -> WinctlResult<bool> {
     let dev_h = HSTRING::from(entry.name.as_str());
     let mut dm = current_devmode_for_device(&entry.name).unwrap_or_else(|_| {
+        // SAFETY: `DEVMODEW` is a plain-old-data C struct valid when zeroed.
         let mut d: DEVMODEW = unsafe { zeroed() };
         d.dmSize = size_of::<DEVMODEW>() as u16;
         d
@@ -1102,6 +1176,7 @@ fn stage_monitor_entry_win32(entry: &MonitorConfigEntry, context: &str) -> Winct
     if entry.primary && entry.active {
         flags |= CDS_SET_PRIMARY;
     }
+    // SAFETY: Stages registry `DEVMODEW` update for `dev_h` with `CDS_NORESET`.
     let rc = unsafe { ChangeDisplaySettingsExW(PCWSTR(dev_h.as_ptr()), Some(&dm), None, flags, None) };
     map_disp_change(rc, context)
 }
@@ -1111,6 +1186,7 @@ fn apply_monitor_profile_win32(profile: &MonitorConfigProfile) -> WinctlResult<b
     for entry in &profile.monitors {
         restart_required |= stage_monitor_entry_win32(entry, "ChangeDisplaySettingsExW(Rollback stage)")?;
     }
+    // SAFETY: Commits all staged rollback `DEVMODEW` entries atomically.
     let commit = unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None) };
     restart_required |= map_disp_change(commit, "ChangeDisplaySettingsExW(Rollback commit)")?;
     Ok(restart_required)
