@@ -26,6 +26,9 @@ description = "100% pure-Rust Windows control, audio, display DDC/CI & EDID, des
 keywords = ["windows", "win32", "audio", "edid", "mcp"]
 categories = ["command-line-utilities", "gui", "os::windows-apis"]
 
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
 [workspace.dependencies]
 guap-table = { path = "../guap-kit/crates/guap-table" }
 guap-export = { path = "../guap-kit/crates/guap-export" }

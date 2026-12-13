@@ -31,3 +31,6 @@ winctl2rust-cmd = { path = "../winctl2rust-cmd", features = ["test-support"] }
 winctl2rust-audio = { path = "../winctl2rust-audio", features = ["test-support"] }
 winctl2rust-display = { path = "../winctl2rust-display", features = ["test-support"] }
 winctl2rust-desktop = { path = "../winctl2rust-desktop", features = ["test-support"] }
+
+[lints]
+workspace = true
