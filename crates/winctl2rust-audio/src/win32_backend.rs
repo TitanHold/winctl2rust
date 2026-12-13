@@ -392,10 +392,8 @@ fn process_name_map() -> HashMap<u32, String> {
     };
     let _guard = OwnedHandle(snap);
     // SAFETY: `PROCESSENTRY32W` is a plain-old-data C struct valid when zeroed with `dwSize` set.
-    let mut entry = PROCESSENTRY32W {
-        dwSize: size_of::<PROCESSENTRY32W>() as u32,
-        ..unsafe { zeroed() }
-    };
+    let mut entry: PROCESSENTRY32W = unsafe { zeroed() };
+    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
     // SAFETY: `snap` is valid and `entry.dwSize` is initialized.
     let first_ok = unsafe { Process32FirstW(snap, &mut entry) }.is_ok();
     if first_ok {

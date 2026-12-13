@@ -4,14 +4,14 @@ This directory stores ready-to-submit package manager manifests matching publish
 
 ## 1. Windows Package Manager (`winget`)
 
-Validate and submit the YAML manifests in `packaging/winget/manifests/a/adpaolucci/winctl2rust/<version>/`:
+Validate and submit the YAML manifests in `packaging/winget/manifests/t/TitanHold/winctl2rust/<version>/`:
 
 ```powershell
 # Local validation using winget CLI
-winget validate --manifest .\packaging\winget\manifests\a\adpaolucci\winctl2rust\0.1.0
+winget validate --manifest .\packaging\winget\manifests\t\TitanHold\winctl2rust\0.1.0
 
 # Or submit an automated PR to microsoft/winget-pkgs using wingetcreate
-wingetcreate submit .\packaging\winget\manifests\a\adpaolucci\winctl2rust\0.1.0
+wingetcreate submit .\packaging\winget\manifests\t\TitanHold\winctl2rust\0.1.0
 ```
 
 Installed portable command aliases: `winctl2rust`, `winctl2rust-win32`, `winctl2rust-iced`, `winctl2rust-mcp`.

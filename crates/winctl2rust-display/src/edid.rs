@@ -205,7 +205,7 @@ pub fn verify_edid_block_checksum(block: &[u8]) -> bool {
 }
 
 pub fn compute_edid_checksum_byte(first_127: &[u8]) -> u8 {
-    let sum = first_127[..127].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+    let sum = first_127.iter().take(127).fold(0u8, |acc, &b| acc.wrapping_add(b));
     0u8.wrapping_sub(sum)
 }
 
@@ -997,5 +997,47 @@ impl TableProvider for EdidTableProvider {
             }
         }
         apply_query(&self.schema(), &rows, req)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixtures::synthetic_edid_256_bytes;
+
+    #[test]
+    fn compute_edid_checksum_byte_empty_slice() {
+        assert_eq!(compute_edid_checksum_byte(&[]), 0);
+    }
+
+    #[test]
+    fn compute_edid_checksum_byte_short_slice() {
+        assert_eq!(compute_edid_checksum_byte(&[1, 2, 3]), 0u8.wrapping_sub(6));
+        assert_eq!(compute_edid_checksum_byte(&[0x55, 0xAB]), 0);
+        let len_126 = [1u8; 126];
+        assert_eq!(compute_edid_checksum_byte(&len_126), 0u8.wrapping_sub(126));
+    }
+
+    #[test]
+    fn compute_edid_checksum_byte_exact_127_bytes() {
+        let raw = synthetic_edid_256_bytes();
+        let chk = compute_edid_checksum_byte(&raw[..127]);
+        assert_eq!(chk, raw[127]);
+
+        let mut block = [0u8; 128];
+        block[..127].copy_from_slice(&raw[..127]);
+        block[127] = chk;
+        assert!(verify_edid_block_checksum(&block));
+    }
+
+    #[test]
+    fn compute_edid_checksum_byte_256_bytes_uses_only_first_127() {
+        let raw = synthetic_edid_256_bytes();
+        assert_eq!(raw.len(), 256);
+        assert_eq!(
+            compute_edid_checksum_byte(&raw),
+            compute_edid_checksum_byte(&raw[..127])
+        );
+        assert_eq!(compute_edid_checksum_byte(&raw), raw[127]);
     }
 }
