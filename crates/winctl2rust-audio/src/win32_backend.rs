@@ -1072,7 +1072,12 @@ impl AudioBackend for Win32AudioBackend {
                 // SAFETY: Activates `IAudioVolumeLevel` on valid `IPart` into `ptr`.
                 unsafe { part.Activate(CLSCTX_ALL.0, &IAudioVolumeLevel::IID, Some(&mut ptr)) }
                     .map_err(|e| map_win32_err(e, "IPart::Activate(IAudioVolumeLevel)"))?;
-                // SAFETY: `ptr` is a valid non-null AddRef'd `IAudioVolumeLevel` pointer returned by `Activate`.
+                if ptr.is_null() {
+                    return Err(WinctlError::HardwareUnavailable(
+                        "IPart::Activate(IAudioVolumeLevel) returned null interface pointer".to_string(),
+                    ));
+                }
+                // SAFETY: `ptr` was verified non-null and is an AddRef'd `IAudioVolumeLevel` pointer returned by `Activate`.
                 let avl = unsafe { IAudioVolumeLevel::from_raw(ptr) };
                 let pcd: IPerChannelDbLevel = avl.into();
                 // SAFETY: Queries channel count on valid `IPerChannelDbLevel`.
@@ -1653,7 +1658,12 @@ impl Win32AudioBackend {
             // SAFETY: Activates `IAudioVolumeLevel` on valid `IPart` into `ptr`.
             unsafe { part.Activate(CLSCTX_ALL.0, &IAudioVolumeLevel::IID, Some(&mut ptr)) }
                 .map_err(|e| map_win32_err(e, "IPart::Activate(IAudioVolumeLevel)"))?;
-            // SAFETY: `ptr` is a freshly AddRef'd `IAudioVolumeLevel` pointer returned by `IPart::Activate`.
+            if ptr.is_null() {
+                return Err(WinctlError::HardwareUnavailable(
+                    "IPart::Activate(IAudioVolumeLevel) returned null interface pointer".to_string(),
+                ));
+            }
+            // SAFETY: `ptr` was verified non-null and is a freshly AddRef'd `IAudioVolumeLevel` pointer returned by `IPart::Activate`.
             let avl = unsafe { IAudioVolumeLevel::from_raw(ptr) };
             let pcd: IPerChannelDbLevel = avl.into();
             // SAFETY: Sets uniform dB level across all channels on valid `IPerChannelDbLevel`.
@@ -1679,7 +1689,12 @@ impl Win32AudioBackend {
             // SAFETY: Activates `IAudioMute` on valid `IPart` into `ptr`.
             unsafe { part.Activate(CLSCTX_ALL.0, &IAudioMute::IID, Some(&mut ptr)) }
                 .map_err(|e| map_win32_err(e, "IPart::Activate(IAudioMute)"))?;
-            // SAFETY: `ptr` is a freshly AddRef'd `IAudioMute` pointer returned by `IPart::Activate`.
+            if ptr.is_null() {
+                return Err(WinctlError::HardwareUnavailable(
+                    "IPart::Activate(IAudioMute) returned null interface pointer".to_string(),
+                ));
+            }
+            // SAFETY: `ptr` was verified non-null and is a freshly AddRef'd `IAudioMute` pointer returned by `IPart::Activate`.
             let am = unsafe { IAudioMute::from_raw(ptr) };
             let target = match mode {
                 MuteAction::Mute => true,

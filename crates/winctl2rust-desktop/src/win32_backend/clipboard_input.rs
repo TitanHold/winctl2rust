@@ -57,29 +57,43 @@ pub(super) fn inspect_clipboard_impl() -> WinctlResult<Vec<ClipboardFormatEntry>
             None
         };
 
-        // SAFETY: Clipboard is open on this thread; returned `HANDLE` is owned by the clipboard and only read while locked.
-        let clip_data = unsafe { GetClipboardData(fmt) };
-        let raw_bytes = match clip_data {
-            Ok(handle) if !handle.is_invalid() => {
-                let hmem = HGLOBAL(handle.0);
-                // SAFETY: Queries byte size of clipboard `HGLOBAL` block while clipboard lock is held.
-                let size = unsafe { GlobalSize(hmem) };
-                if size > 0 {
-                    if let Ok(lock) = OwnedGlobalLock::lock(hmem) {
-                        let mut bytes = vec![0u8; size];
-                        // SAFETY: `lock.ptr` points to at least `size` readable bytes and `bytes` is a freshly allocated disjoint buffer of length `size`.
-                        unsafe {
-                            copy_nonoverlapping(lock.ptr.cast::<u8>(), bytes.as_mut_ptr(), size);
+        const MAX_CLIPBOARD_INSPECT_BYTES: usize = 16 * 1024 * 1024;
+
+        /// Returns `true` only for clipboard formats backed by `HGLOBAL` memory objects (excluding
+        /// GDI handles like `CF_BITMAP`, `CF_PALETTE`, `CF_ENHMETAFILE`, `CF_METAFILEPICT`, display
+        /// formats, and private/GDI ranges where calling `GlobalSize`/`GlobalLock` is UB).
+        fn is_hglobal_clipboard_format(fmt: u32) -> bool {
+            // Reject GDI / owner-display / private-object ranges (0x0080..=0x008F, 0x0200..=0x03FF)
+            !(matches!(fmt, 2 | 3 | 9 | 14 | 0x0080 | 0x0082 | 0x0083 | 0x008E) || (0x0200..=0x03FF).contains(&fmt))
+        }
+
+        let raw_bytes = if is_hglobal_clipboard_format(fmt) {
+            // SAFETY: Clipboard is open on this thread and `fmt` is an `HGLOBAL`-backed format; handle is owned by the clipboard and only read while locked.
+            match unsafe { GetClipboardData(fmt) } {
+                Ok(handle) if !handle.is_invalid() => {
+                    let hmem = HGLOBAL(handle.0);
+                    // SAFETY: Queries byte size of clipboard `HGLOBAL` block while clipboard lock is held.
+                    let size = unsafe { GlobalSize(hmem) };
+                    let copy_len = size.min(MAX_CLIPBOARD_INSPECT_BYTES);
+                    if copy_len > 0 {
+                        if let Ok(lock) = OwnedGlobalLock::lock(hmem) {
+                            let mut bytes = vec![0u8; copy_len];
+                            // SAFETY: `lock.ptr` points to at least `size >= copy_len` readable bytes and `bytes` is a freshly allocated disjoint buffer of length `copy_len`.
+                            unsafe {
+                                copy_nonoverlapping(lock.ptr.cast::<u8>(), bytes.as_mut_ptr(), copy_len);
+                            }
+                            bytes
+                        } else {
+                            Vec::new()
                         }
-                        bytes
                     } else {
                         Vec::new()
                     }
-                } else {
-                    Vec::new()
                 }
+                _ => Vec::new(),
             }
-            _ => Vec::new(),
+        } else {
+            Vec::new()
         };
 
         entries.push(build_clipboard_entry(fmt, registered_name, raw_bytes));

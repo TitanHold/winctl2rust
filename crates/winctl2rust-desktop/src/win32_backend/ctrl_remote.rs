@@ -17,8 +17,9 @@ use windows::Win32::UI::Controls::{
     LVM_GETITEMW, TVGN_CHILD, TVGN_NEXT, TVGN_ROOT, TVIF_TEXT, TVITEMW, TVM_GETITEMW, TVM_GETNEXTITEM,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CB_GETCOUNT, CB_GETLBTEXT, CB_GETLBTEXTLEN, GetWindowThreadProcessId, LB_GETCOUNT, LB_GETTEXT, LB_GETTEXTLEN,
-    SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETTEXT, WM_GETTEXTLENGTH,
+    CB_GETCOUNT, CB_GETLBTEXT, CB_GETLBTEXTLEN, CBS_HASSTRINGS, CBS_OWNERDRAWFIXED, CBS_OWNERDRAWVARIABLE, GWL_STYLE,
+    GetWindowLongW, GetWindowThreadProcessId, LB_GETCOUNT, LB_GETTEXT, LB_GETTEXTLEN, LBS_HASSTRINGS,
+    LBS_OWNERDRAWFIXED, LBS_OWNERDRAWVARIABLE, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETTEXT, WM_GETTEXTLENGTH,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -555,50 +556,65 @@ pub(super) fn export_sys_controls_impl() -> WinctlResult<Vec<CtrlExportItem>> {
                     }
                 }
             } else if lower == "listbox" {
-                let count = send_msg_timeout(hwnd, LB_GETCOUNT, WPARAM(0), LPARAM(0))
-                    .unwrap_or(0)
-                    .min(MAX_CTRL_EXPORT_ITEMS_PER_CONTROL);
-                for r in 0..count {
-                    let len = send_msg_timeout(hwnd, LB_GETTEXTLEN, WPARAM(r), LPARAM(0)).unwrap_or(0);
-                    if len > 0 && len < 4096 {
-                        let mut buf = vec![0u16; len + 2];
-                        if send_msg_timeout(hwnd, LB_GETTEXT, WPARAM(r), LPARAM(buf.as_mut_ptr() as isize)).is_some() {
-                            let text = decode_utf16_nul_terminated(&buf);
-                            if !text.is_empty() {
-                                out.push(CtrlExportItem {
-                                    source_hwnd: hwnd_val,
-                                    control_class: class_name.clone(),
-                                    process_name: process_name.clone(),
-                                    row_index: r as u32,
-                                    col_index: 0,
-                                    column_title: "ListBoxItem".to_string(),
-                                    item_text: text,
-                                });
+                // SAFETY: Queries window style flags on live `hwnd` to avoid calling `LB_GETTEXT` on owner-drawn controls lacking `LBS_HASSTRINGS` (which write raw pointer-sized `LPARAM` data).
+                let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+                let owner_drawn_no_strings = (style & (LBS_OWNERDRAWFIXED as u32 | LBS_OWNERDRAWVARIABLE as u32)) != 0
+                    && (style & (LBS_HASSTRINGS as u32)) == 0;
+                if !owner_drawn_no_strings {
+                    let count = send_msg_timeout(hwnd, LB_GETCOUNT, WPARAM(0), LPARAM(0))
+                        .unwrap_or(0)
+                        .min(MAX_CTRL_EXPORT_ITEMS_PER_CONTROL);
+                    for r in 0..count {
+                        let len = send_msg_timeout(hwnd, LB_GETTEXTLEN, WPARAM(r), LPARAM(0)).unwrap_or(0);
+                        if len > 0 && len < 4096 {
+                            let mut buf = vec![0u16; 8192];
+                            if send_msg_timeout(hwnd, LB_GETTEXT, WPARAM(r), LPARAM(buf.as_mut_ptr() as isize))
+                                .is_some()
+                            {
+                                let text = decode_utf16_nul_terminated(&buf);
+                                if !text.is_empty() {
+                                    out.push(CtrlExportItem {
+                                        source_hwnd: hwnd_val,
+                                        control_class: class_name.clone(),
+                                        process_name: process_name.clone(),
+                                        row_index: r as u32,
+                                        col_index: 0,
+                                        column_title: "ListBoxItem".to_string(),
+                                        item_text: text,
+                                    });
+                                }
                             }
                         }
                     }
                 }
             } else if lower == "combobox" {
-                let count = send_msg_timeout(hwnd, CB_GETCOUNT, WPARAM(0), LPARAM(0))
-                    .unwrap_or(0)
-                    .min(MAX_CTRL_EXPORT_ITEMS_PER_CONTROL);
-                for r in 0..count {
-                    let len = send_msg_timeout(hwnd, CB_GETLBTEXTLEN, WPARAM(r), LPARAM(0)).unwrap_or(0);
-                    if len > 0 && len < 4096 {
-                        let mut buf = vec![0u16; len + 2];
-                        if send_msg_timeout(hwnd, CB_GETLBTEXT, WPARAM(r), LPARAM(buf.as_mut_ptr() as isize)).is_some()
-                        {
-                            let text = decode_utf16_nul_terminated(&buf);
-                            if !text.is_empty() {
-                                out.push(CtrlExportItem {
-                                    source_hwnd: hwnd_val,
-                                    control_class: class_name.clone(),
-                                    process_name: process_name.clone(),
-                                    row_index: r as u32,
-                                    col_index: 0,
-                                    column_title: "ComboBoxItem".to_string(),
-                                    item_text: text,
-                                });
+                // SAFETY: Queries window style flags on live `hwnd` to avoid calling `CB_GETLBTEXT` on owner-drawn controls lacking `CBS_HASSTRINGS`.
+                let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+                let owner_drawn_no_strings = (style & (CBS_OWNERDRAWFIXED as u32 | CBS_OWNERDRAWVARIABLE as u32)) != 0
+                    && (style & (CBS_HASSTRINGS as u32)) == 0;
+                if !owner_drawn_no_strings {
+                    let count = send_msg_timeout(hwnd, CB_GETCOUNT, WPARAM(0), LPARAM(0))
+                        .unwrap_or(0)
+                        .min(MAX_CTRL_EXPORT_ITEMS_PER_CONTROL);
+                    for r in 0..count {
+                        let len = send_msg_timeout(hwnd, CB_GETLBTEXTLEN, WPARAM(r), LPARAM(0)).unwrap_or(0);
+                        if len > 0 && len < 4096 {
+                            let mut buf = vec![0u16; 8192];
+                            if send_msg_timeout(hwnd, CB_GETLBTEXT, WPARAM(r), LPARAM(buf.as_mut_ptr() as isize))
+                                .is_some()
+                            {
+                                let text = decode_utf16_nul_terminated(&buf);
+                                if !text.is_empty() {
+                                    out.push(CtrlExportItem {
+                                        source_hwnd: hwnd_val,
+                                        control_class: class_name.clone(),
+                                        process_name: process_name.clone(),
+                                        row_index: r as u32,
+                                        col_index: 0,
+                                        column_title: "ComboBoxItem".to_string(),
+                                        item_text: text,
+                                    });
+                                }
                             }
                         }
                     }
