@@ -60,9 +60,9 @@ use windows::Win32::UI::Shell::{
     IShellLinkW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GetForegroundWindow, GetWindowThreadProcessId, HWND_BROADCAST, IsWindowVisible,
-    PostMessageW, SC_MONITORPOWER, SHOW_WINDOW_CMD, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
-    SW_SHOWNORMAL, SendMessageW, ShowWindow, WM_CLOSE, WM_SETTEXT, WM_SYSCOMMAND,
+    EnumWindows, FindWindowW, GetForegroundWindow, GetWindowThreadProcessId, HWND_BROADCAST, IsWindow, IsWindowVisible,
+    PostMessageW, SC_MONITORPOWER, SHOW_WINDOW_CMD, SMTO_ABORTIFHUNG, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SendMessageTimeoutW, ShowWindow, WM_CLOSE, WM_SETTEXT, WM_SYSCOMMAND,
 };
 use windows::core::{BOOL, BSTR, HSTRING, Interface, PCWSTR, PWSTR};
 
@@ -628,12 +628,19 @@ impl CmdBackend for Win32CmdBackend {
                     }
                     WinSelector::Handle => {
                         let parsed = parse_usize_handle(target)?;
-                        if parsed == 0 {
-                            return Err(WinctlError::InvalidInput(
-                                "HWND(0) is not a valid window handle".to_string(),
-                            ));
+                        if parsed == 0 || parsed == 0xFFFF {
+                            return Err(WinctlError::InvalidInput(format!(
+                                "HWND(0x{parsed:x}) is not a valid target window handle"
+                            )));
                         }
-                        vec![HWND(parsed as *mut c_void)]
+                        let hwnd = HWND(parsed as *mut c_void);
+                        // SAFETY: `IsWindow` safely checks whether `hwnd` refers to an existing window.
+                        if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                            return Err(WinctlError::InvalidInput(format!(
+                                "HWND(0x{parsed:x}) does not refer to an existing window"
+                            )));
+                        }
+                        vec![hwnd]
                     }
                     WinSelector::Active => {
                         // SAFETY: Queries current foreground window handle.
@@ -746,13 +753,17 @@ impl CmdBackend for Win32CmdBackend {
                         }
                         WinAction::SetText => {
                             if let Some(ref wide) = txt {
-                                // SAFETY: `wide` is a NUL-terminated UTF-16 buffer outliving the synchronous `SendMessageW` call.
+                                let mut _res: usize = 0;
+                                // SAFETY: `wide` is a NUL-terminated UTF-16 buffer outliving the bounded `SendMessageTimeoutW` call.
                                 unsafe {
-                                    let _ = SendMessageW(
+                                    let _ = SendMessageTimeoutW(
                                         *hwnd,
                                         WM_SETTEXT,
-                                        Some(WPARAM(0)),
-                                        Some(LPARAM(wide.as_ptr() as isize)),
+                                        WPARAM(0),
+                                        LPARAM(wide.as_ptr() as isize),
+                                        SMTO_ABORTIFHUNG,
+                                        2000,
+                                        Some(&mut _res),
                                     );
                                 }
                             }

@@ -705,6 +705,11 @@ fn parse_command_tokens(tokens: &[String]) -> WinctlResult<ScriptCommand> {
             let duration_ms: u32 = args[1]
                 .parse()
                 .map_err(|_| WinctlError::ParseError(format!("invalid beep duration '{}'", args[1])))?;
+            if duration_ms == 0 || duration_ms > 10_000 {
+                return Err(WinctlError::InvalidInput(format!(
+                    "beep duration {duration_ms} ms out of safe range (1..=10000 ms)"
+                )));
+            }
             Ok(ScriptCommand::Beep { freq_hz, duration_ms })
         }
         "wait" => {
@@ -714,6 +719,11 @@ fn parse_command_tokens(tokens: &[String]) -> WinctlResult<ScriptCommand> {
             let ms: u64 = raw
                 .parse()
                 .map_err(|_| WinctlError::ParseError(format!("invalid wait ms '{raw}'")))?;
+            if ms > 300_000 {
+                return Err(WinctlError::InvalidInput(format!(
+                    "wait duration {ms} ms exceeds 300000 ms (5 minute) safety cap"
+                )));
+            }
             Ok(ScriptCommand::Wait { ms })
         }
         "exec" | "execmd" => {
