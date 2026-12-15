@@ -15,6 +15,16 @@ Ready-to-submit **WinGet** & **Linux Homebrew** manifests live in [`packaging/`]
 
 > **Platform Support:** Windows (`x86_64`) and Linux (`x86_64`). macOS is currently not supported for the time being.
 
+<!-- GUAP-ALPHA-START -->
+## v1 Alpha Pre-Release & Screenshots
+
+- **Initial v1 Alpha Release (`2026.12.15-778c`)**: [WinCtl2Rust v1 Alpha (2026.12.15-778c)](https://github.com/TitanHold/winctl2rust/releases/tag/2026.12.15-778c) *(Windows `x86_64` static CRT + Linux `x86_64`; clean-OS Windows Sandbox verified in `gate-20261215092540`)*.
+
+| Native Win32 (`winctl2rust-win32.exe`) | Cross-Platform Iced 0.14 (`winctl2rust-iced`) |
+| :---: | :---: |
+| ![winctl2rust Win32 GUI](docs/screenshots/winctl2rust-win32.png) | ![winctl2rust Iced GUI](docs/screenshots/winctl2rust-iced.png) |
+<!-- GUAP-ALPHA-END -->
+
 **`winctl2rust`** is a 100% pure-Rust suite of 22 non-hooking Windows control, CoreAudio, DDC/CI & VESA EDID display, and desktop inspection utilities on top of [`guap-kit`](https://github.com/TitanHold/guap-kit):
 1. **`winctl2rust-win32`** (**WinSafe `0.0.29`**) — Native zero-GPU Win32 virtual list console (`LVS_OWNERDATA`, ComCtl v6, Per-Monitor DPI v2).
 2. **`winctl2rust-iced`** (**Iced `0.14`**) — Cross-platform GUI (`wgpu` + `tiny-skia` CPU fallback) supporting offline EDID/DSL/OpenType/`.lnk` analysis across OSes.
