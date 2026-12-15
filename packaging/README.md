@@ -16,7 +16,7 @@ wingetcreate submit .\packaging\winget\manifests\t\TitanHold\winctl2rust\0.1.0
 
 Installed portable command aliases: `winctl2rust`, `winctl2rust-win32`, `winctl2rust-iced`, `winctl2rust-mcp`.
 
-## 2. Homebrew (`macOS` & `Linux`)
+## 2. Homebrew (`Linux`; macOS is currently not supported for the time being)
 
 Copy `packaging/homebrew/winctl2rust.rb` into `Formula/winctl2rust.rb` of a tap repository (e.g., `TitanHold/homebrew-tap`):
 
