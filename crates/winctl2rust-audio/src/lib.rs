@@ -978,4 +978,42 @@ mod tests {
         .unwrap();
         assert_eq!(structured["plan"]["target"], json!("/dev/audio"));
     }
+
+    #[test]
+    fn audio_backend_rejects_non_finite_floats_and_ctl_rejects_save_file_encoding() {
+        let mock = Arc::new(MockAudioBackend::with_sample_data());
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(matches!(
+                mock.set_volume_scalar("Speakers", bad),
+                Err(WinctlError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                mock.set_channel_volumes("Speakers", &[0.5, bad]),
+                Err(WinctlError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                mock.set_volume_db("Speakers", bad),
+                Err(WinctlError::InvalidInput(_))
+            ));
+        }
+
+        let parsed = parse_ctl_command("/SaveFileEncoding utf8 /Mute vlc.exe").unwrap();
+        let exec_err = execute_ctl(mock.as_ref(), &parsed).unwrap_err();
+        assert!(
+            matches!(exec_err, WinctlError::InvalidInput(ref msg) if msg.contains("/SaveFileEncoding")),
+            "expected InvalidInput mentioning /SaveFileEncoding, got {exec_err:?}"
+        );
+
+        let ctl_action = crate::ctl::AudioCtlAction::new(mock);
+        let dry_err = guap_mcp::ActionCommand::execute(
+            &ctl_action,
+            &json!({ "command_line": "/SaveFileEncoding utf8 /Mute vlc.exe" }),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(dry_err, guap_mcp::McpToolError::InvalidParams(ref msg) if msg.contains("/SaveFileEncoding")),
+            "expected InvalidParams mentioning /SaveFileEncoding, got {dry_err:?}"
+        );
+    }
 }

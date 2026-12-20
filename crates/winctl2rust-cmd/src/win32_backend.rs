@@ -9,8 +9,9 @@ use std::time::Duration;
 use chrono::Local;
 use winctl2rust_core::{WinctlError, WinctlResult};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS, GlobalFree,
-    HANDLE, HGLOBAL, HWND, LPARAM, RPC_E_CHANGED_MODE, SetLastError, VARIANT_FALSE, VARIANT_TRUE, WPARAM,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS, GetLastError,
+    GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, RPC_E_CHANGED_MODE, SetLastError, VARIANT_FALSE, VARIANT_TRUE,
+    WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender};
@@ -49,7 +50,7 @@ use windows::Win32::System::TaskScheduler::{
 use windows::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, CREATE_NEW_CONSOLE, CREATE_NO_WINDOW,
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, GetProcessId, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, INFINITE,
+    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, GetProcessId, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
     InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, NORMAL_PRIORITY_CLASS, OpenProcess,
     PROCESS_ACCESS_RIGHTS, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, REALTIME_PRIORITY_CLASS, STARTF_USESHOWWINDOW,
     STARTUPINFOEXW, STARTUPINFOW, SetPriorityClass, SetProcessAffinityMask, UpdateProcThreadAttribute,
@@ -72,7 +73,9 @@ use crate::from_proc::{
     FromProcessRequest, FromProcessResult, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS_VALUE, PROCESS_CREATE_PROCESS_ACCESS,
     ProcessSummary,
 };
-use crate::run::{LaunchProfile, LaunchResult, PriorityClass, RunAsMode, WindowState};
+use crate::run::{
+    DEFAULT_WAIT_TIMEOUT_MS, LaunchProfile, LaunchResult, MAX_WAIT_TIMEOUT_MS, PriorityClass, RunAsMode, WindowState,
+};
 use crate::script::{
     ClipboardOp, MuteMode, PowerAction, RegValueKind, ScriptCommand, ScriptStepResult, ServiceAction, WinAction,
     WinSelector, apply_ini_operation, validate_shortcut_title,
@@ -402,6 +405,9 @@ impl CmdBackend for Win32CmdBackend {
                 let endpoint: IAudioEndpointVolume = unsafe { endpoint_device.Activate(CLSCTX_ALL, None) }
                     .map_err(|e| map_win32_err(e, "IMMDevice::Activate(IAudioEndpointVolume)"))?;
                 let avg = (f32::from(*left) + f32::from(*right)) / (2.0 * 65535.0);
+                if !avg.is_finite() {
+                    return Err(WinctlError::InvalidInput("setvolume scalar must be finite".to_string()));
+                }
                 let scalar = avg.clamp(0.0, 1.0);
                 // SAFETY: Sets normalized scalar `[0.0, 1.0]` on valid `endpoint` with null event-context pointer.
                 unsafe { endpoint.SetMasterVolumeLevelScalar(scalar, std::ptr::null()) }
@@ -926,8 +932,9 @@ impl CmdBackend for Win32CmdBackend {
             } else {
                 None
             };
+            let timeout_ms = profile.wait_timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS);
             let exit_code = if profile.wait_for_exit && !sei.hProcess.is_invalid() {
-                wait_and_read_exit_code(sei.hProcess)
+                wait_and_read_exit_code(sei.hProcess, timeout_ms)?
             } else {
                 None
             };
@@ -985,8 +992,9 @@ impl CmdBackend for Win32CmdBackend {
             unsafe { SetProcessAffinityMask(pi.hProcess, mask) }
                 .map_err(|e| map_win32_err(e, "SetProcessAffinityMask"))?;
         }
+        let timeout_ms = profile.wait_timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS);
         let exit_code = if profile.wait_for_exit {
-            wait_and_read_exit_code(pi.hProcess)
+            wait_and_read_exit_code(pi.hProcess, timeout_ms)?
         } else {
             None
         };
@@ -1316,16 +1324,31 @@ impl CmdBackend for Win32CmdBackend {
     }
 }
 
-fn wait_and_read_exit_code(handle: HANDLE) -> Option<u32> {
+fn wait_and_read_exit_code(handle: HANDLE, timeout_ms: u32) -> WinctlResult<Option<u32>> {
+    let bounded_ms = timeout_ms.clamp(1, MAX_WAIT_TIMEOUT_MS);
     // SAFETY: `handle` is a valid live process handle owned by caller's `OwnedHandle`.
-    unsafe {
-        let _ = WaitForSingleObject(handle, INFINITE);
-        let mut code = 0u32;
-        if GetExitCodeProcess(handle, &mut code).is_ok() {
-            Some(code)
+    let status = unsafe { WaitForSingleObject(handle, bounded_ms) };
+    if status == WAIT_TIMEOUT {
+        return Err(WinctlError::win32(
+            WAIT_TIMEOUT.0,
+            format!("WaitForSingleObject(process) timed out after {bounded_ms}ms"),
+        ));
+    }
+    if status != WAIT_OBJECT_0 {
+        let code = if status == WAIT_FAILED {
+            // SAFETY: Retrieves the thread's last Win32 error immediately after `WAIT_FAILED`.
+            unsafe { GetLastError() }.0
         } else {
-            None
-        }
+            status.0
+        };
+        return Err(WinctlError::win32(code, "WaitForSingleObject(process)"));
+    }
+    let mut code = 0u32;
+    // SAFETY: Process handle is signaled (`WAIT_OBJECT_0`) and owned by caller's `OwnedHandle`.
+    if unsafe { GetExitCodeProcess(handle, &mut code) }.is_ok() {
+        Ok(Some(code))
+    } else {
+        Ok(None)
     }
 }
 

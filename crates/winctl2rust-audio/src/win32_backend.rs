@@ -534,8 +534,14 @@ fn collect_subunits_for_device(
                         if ch == 0 {
                             db = lvl;
                         }
-                        let pct = if (max_db - min_db).abs() > f32::EPSILON {
+                        let pct = if lvl.is_finite()
+                            && min_db.is_finite()
+                            && max_db.is_finite()
+                            && (max_db - min_db).abs() > f32::EPSILON
+                        {
                             ((lvl - min_db) / (max_db - min_db) * 100.0).clamp(0.0, 100.0)
+                        } else if !lvl.is_finite() {
+                            0.0
                         } else {
                             100.0
                         };
@@ -843,6 +849,9 @@ impl AudioBackend for Win32AudioBackend {
     }
 
     fn set_volume_scalar(&self, target_id: &str, scalar: f32) -> WinctlResult<AudioStateSnapshot> {
+        if !scalar.is_finite() {
+            return Err(WinctlError::InvalidInput("volume scalar must be finite".to_string()));
+        }
         let _com = ComApartmentGuard::init()?;
         let items = self.list_audio_items()?;
         let item = resolve_audio_target(&items, target_id)?.clone();
@@ -954,6 +963,11 @@ impl AudioBackend for Win32AudioBackend {
         if channels.is_empty() {
             return Err(WinctlError::InvalidInput(
                 "channel volumes list must not be empty".to_string(),
+            ));
+        }
+        if channels.iter().any(|c| !c.is_finite()) {
+            return Err(WinctlError::InvalidInput(
+                "channel volume scalars must all be finite".to_string(),
             ));
         }
         let _com = ComApartmentGuard::init()?;
@@ -1101,6 +1115,9 @@ impl AudioBackend for Win32AudioBackend {
     }
 
     fn set_volume_db(&self, target_id: &str, db: f32) -> WinctlResult<AudioStateSnapshot> {
+        if !db.is_finite() {
+            return Err(WinctlError::InvalidInput("volume dB must be finite".to_string()));
+        }
         let _com = ComApartmentGuard::init()?;
         let items = self.list_audio_items()?;
         let item = resolve_audio_target(&items, target_id)?.clone();

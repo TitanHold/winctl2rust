@@ -1186,7 +1186,7 @@ impl ActionCommand for ScriptAction {
             .ok_or_else(|| McpToolError::InvalidParams("missing string parameter 'script'".to_string()))?;
         let vars = extract_vars(args)?;
         let parsed = parse_script(script, &vars).map_err(McpToolError::from)?;
-        let (step_before, snapshot) = build_script_before_snapshot(self.command_id(), &parsed);
+        let (step_before, snapshot) = build_script_before_snapshot(self.command_id(), &parsed, !dry_run);
 
         if dry_run {
             let plan = parsed
@@ -1276,7 +1276,11 @@ fn decode_hex(hex: &str) -> Result<Vec<u8>, McpToolError> {
     Ok(out)
 }
 
-fn build_script_before_snapshot(command_id: &str, parsed: &[ParsedScriptCommand]) -> (Vec<Value>, RollbackSnapshot) {
+fn build_script_before_snapshot(
+    command_id: &str,
+    parsed: &[ParsedScriptCommand],
+    capture_file_contents: bool,
+) -> (Vec<Value>, RollbackSnapshot) {
     let mut step_before = Vec::with_capacity(parsed.len());
     let mut all_restorable = true;
     for step in parsed {
@@ -1284,12 +1288,16 @@ fn build_script_before_snapshot(command_id: &str, parsed: &[ParsedScriptCommand]
             ScriptCommand::IniFile { file, section, key, .. } => {
                 let existed = file.exists();
                 let (prior_content, prior_truncated) = if existed {
-                    match fs::read(file) {
-                        Ok(bytes) if bytes.len() <= MAX_SCRIPT_SNAPSHOT_BYTES => match String::from_utf8(bytes) {
-                            Ok(s) => (Some(s), false),
-                            Err(_) => (None, true),
-                        },
-                        _ => (None, true),
+                    if !capture_file_contents {
+                        (None, true)
+                    } else {
+                        match fs::read(file) {
+                            Ok(bytes) if bytes.len() <= MAX_SCRIPT_SNAPSHOT_BYTES => match String::from_utf8(bytes) {
+                                Ok(s) => (Some(s), false),
+                                Err(_) => (None, true),
+                            },
+                            _ => (None, true),
+                        }
                     }
                 } else {
                     (None, false)
@@ -1313,11 +1321,15 @@ fn build_script_before_snapshot(command_id: &str, parsed: &[ParsedScriptCommand]
                 lnk_path.push(format!("{title}.lnk"));
                 let existed = lnk_path.exists();
                 let (prior_bytes_hex, prior_truncated) = if existed {
-                    match fs::read(&lnk_path) {
-                        Ok(bytes) if bytes.len() <= MAX_SCRIPT_SNAPSHOT_BYTES => {
-                            (Some(encode_hex_lower(&bytes)), false)
+                    if !capture_file_contents {
+                        (None, true)
+                    } else {
+                        match fs::read(&lnk_path) {
+                            Ok(bytes) if bytes.len() <= MAX_SCRIPT_SNAPSHOT_BYTES => {
+                                (Some(encode_hex_lower(&bytes)), false)
+                            }
+                            _ => (None, true),
                         }
-                        _ => (None, true),
                     }
                 } else {
                     (None, false)
@@ -1357,6 +1369,9 @@ fn build_script_before_snapshot(command_id: &str, parsed: &[ParsedScriptCommand]
     };
     let restore_hint = if all_restorable {
         "Restore prior INI contents or remove created .lnk shortcut from captured before_state".to_string()
+    } else if !capture_file_contents {
+        "Dry-run omits pre-existing file contents; execute with dry_run=false to capture a restorable snapshot"
+            .to_string()
     } else {
         "Script includes non-reversible or truncated (>64 KiB) actions; review before_state.steps and reverse manually where applicable".to_string()
     };
