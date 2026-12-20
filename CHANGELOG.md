@@ -8,6 +8,7 @@ and releases follow **GUAP Policy G10** (`YYYY.MM.DD-<h4>` Git tags; Cargo SemVe
 ## [Unreleased]
 
 ### Added & Changed
+- **MSRV Alignment (`1.92`)**: Aligned declared `rust-version` and current docs from `1.89` to `1.92` to match resolved `rfd 0.18.0` (`rust-version = "1.92"`).
 - **Schema Parity, `guap/rollback` & Mid-Flight Recovery**:
   - Added `--rollback-dir <PATH>` on both `winctl2rust-mcp` and `winctl2rust mcp` for persistent `RollbackSnapshot` JSON receipts, advertised `capabilities.experimental.guapRollback = true`, and enforced `-32003` policy precedence ahead of `-32602` JSON Schema validation.
   - Aligned MCP schemas and parsers for flat `LaunchProfile` keys (`cmd_run`, `cmd_run_validate`), structured `run_at` objects without `when` (`cmd_atnow`), and mixed audio control arguments (`audio_view_control`, `audio_ctl`).
