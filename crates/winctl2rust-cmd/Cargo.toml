@@ -12,6 +12,10 @@ description = "Non-hooking command script DSL, launch profiles, parent-attribute
 default = []
 test-support = []
 
+[[test]]
+name = "cmd_tests"
+required-features = ["test-support"]
+
 [dependencies]
 winctl2rust-core.workspace = true
 guap-table.workspace = true
