@@ -654,3 +654,20 @@ fn cli_mcp_rollback_dir_persists_snapshot_to_disk_via_stdio_binary() {
     let reloaded = guap_mcp::RollbackStore::with_dir(&rb_dir).unwrap();
     assert!(reloaded.get(snap_id).unwrap().is_some());
 }
+
+#[test]
+fn quote_ctl_token_roundtrips_whitespace_quotes_backslashes_and_empty() {
+    use winctl2rust_audio::ctl::tokenize_ctl_args;
+    use winctl2rust_cli::quote_ctl_token;
+
+    let tokens = [
+        "/SetVolume",
+        "Speakers \"USB Audio\"",
+        "C:\\Program Files\\Audio\\",
+        "",
+        "50",
+    ];
+    let joined = tokens.iter().map(|t| quote_ctl_token(t)).collect::<Vec<_>>().join(" ");
+    let parsed = tokenize_ctl_args(&joined).unwrap();
+    assert_eq!(parsed, tokens.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+}

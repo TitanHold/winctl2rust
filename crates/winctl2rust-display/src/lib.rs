@@ -651,4 +651,28 @@ mod tests {
         assert!(correlated[0].0.active);
         assert!(!correlated[1].0.active);
     }
+
+    #[test]
+    fn regression_monitors_apply_rejects_path_traversal_and_nul_even_in_dry_run() {
+        let mock = Arc::new(MockDisplayBackend::with_sample_data());
+        let action = crate::monitors::MonitorsApplyAction::new(Arc::clone(&mock) as Arc<dyn DisplayBackend>);
+
+        for op in ["save_config", "load_config"] {
+            for bad_path in ["../escape.ini", "sub\\..\\escape.ini", "bad\0path.ini", ""] {
+                for dry_run in [true, false] {
+                    let err = guap_mcp::ActionCommand::execute(
+                        &action,
+                        &json!({ "operation": op, "path": bad_path }),
+                        dry_run,
+                    )
+                    .unwrap_err();
+                    assert!(
+                        matches!(err, guap_mcp::McpToolError::InvalidParams(_)),
+                        "expected InvalidParams for op={op}, path={bad_path:?}, dry_run={dry_run}, got {err:?}"
+                    );
+                }
+            }
+        }
+        assert!(mock.action_log.lock().unwrap().is_empty());
+    }
 }

@@ -770,7 +770,7 @@ impl ActionCommand for ClipHistControlAction {
                 "path": { "type": "string", "description": "JSON file path for export_json/import_json" },
                 "db_path": { "type": "string", "description": "Optional override SQLite archive path" },
                 "wait_for_update": { "type": "boolean", "description": "When true during capture_current, listen for WM_CLIPBOARDUPDATE via AddClipboardFormatListener" },
-                "timeout_ms": { "type": "integer", "minimum": 0 }
+                "timeout_ms": { "type": "integer", "minimum": 0, "maximum": 60000 }
             },
             "required": ["operation"]
         })
@@ -1093,10 +1093,19 @@ impl ActionCommand for ClipHistControlAction {
 
         let op_norm = input.operation.trim().to_ascii_lowercase();
         let parsed_op = match op_norm.as_str() {
-            "capture_current" => ParsedClipHistOp::CaptureCurrent {
-                wait_for_update: input.wait_for_update.unwrap_or(false),
-                timeout_ms: input.timeout_ms.unwrap_or(2000),
-            },
+            "capture_current" => {
+                const MAX_CLIPBOARD_WAIT_TIMEOUT_MS: u32 = 60_000;
+                let timeout_ms = input.timeout_ms.unwrap_or(2000);
+                if timeout_ms > MAX_CLIPBOARD_WAIT_TIMEOUT_MS {
+                    return Err(McpToolError::from(WinctlError::InvalidInput(format!(
+                        "timeout_ms {timeout_ms} exceeds maximum safe bound ({MAX_CLIPBOARD_WAIT_TIMEOUT_MS}ms)"
+                    ))));
+                }
+                ParsedClipHistOp::CaptureCurrent {
+                    wait_for_update: input.wait_for_update.unwrap_or(false),
+                    timeout_ms,
+                }
+            }
             "clear" => ParsedClipHistOp::Clear,
             "restore" => {
                 let entry_id = input.entry_id.filter(|&v| v > 0).ok_or_else(|| {
