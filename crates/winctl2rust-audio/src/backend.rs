@@ -729,6 +729,9 @@ impl AudioBackend for MockAudioBackend {
                 "mock injected set_volume_scalar failure at call {call_idx} for '{target_id}'"
             )));
         }
+        if !scalar.is_finite() {
+            return Err(WinctlError::InvalidInput("volume scalar must be finite".to_string()));
+        }
         let clamped = scalar.clamp(0.0, 1.0);
         let mut items = self.items.lock().unwrap();
         let target_key = resolve_audio_target(&items, target_id)?.item_id.clone();
@@ -761,6 +764,11 @@ impl AudioBackend for MockAudioBackend {
                 "channel volumes list must not be empty".to_string(),
             ));
         }
+        if channels.iter().any(|c| !c.is_finite()) {
+            return Err(WinctlError::InvalidInput(
+                "channel volume scalars must all be finite".to_string(),
+            ));
+        }
         let mut items = self.items.lock().unwrap();
         let target_key = resolve_audio_target(&items, target_id)?.item_id.clone();
         let item = items.iter_mut().find(|i| i.item_id == target_key).unwrap();
@@ -788,6 +796,9 @@ impl AudioBackend for MockAudioBackend {
 
     fn set_volume_db(&self, target_id: &str, db: f32) -> WinctlResult<AudioStateSnapshot> {
         self.check_faults()?;
+        if !db.is_finite() {
+            return Err(WinctlError::InvalidInput("volume dB must be finite".to_string()));
+        }
         let mut items = self.items.lock().unwrap();
         let target_key = resolve_audio_target(&items, target_id)?.item_id.clone();
         let item = items.iter_mut().find(|i| i.item_id == target_key).unwrap();

@@ -2,18 +2,14 @@
 
 ## Supported Versions
 
+Active Alpha releases follow GUAP Policy G10 Git tags (latest tagged release: `2026.12.15-778c`).
+
 | Version | Supported |
 | :--- | :--- |
 | `0.1.x` | :white_check_mark: |
 
 Policy-gate integrity (`PolicyMode::ReadOnlyOnly` default returning JSON-RPC `-32003`), deterministic `dry_run` previews, safe Windows command/environment quoting, and strict R4 invariants (zero `RunAsDate`, zero DLL injection, zero API hooking, zero credential harvesting) are top priorities for `winctl2rust`.
 
-If you discover a security vulnerability, policy-gate bypass, command-injection/quoting edge case, or R4 boundary violation:
-1. **Do not disclose it publicly** via GitHub Issues.
-2. Submit a report privately via GitHub Private Vulnerability Reporting under the Security tab:
-   `https://github.com/TitanHold/winctl2rust/security/advisories/new`
-3. You will receive an acknowledgment within 48 hours.
-4. A security patch and advisory will be coordinated and released promptly.
 
 ## Reporting a Vulnerability
 
@@ -23,7 +19,7 @@ Please **do not** report security vulnerabilities through public GitHub issues, 
    Open the **Security** tab on [`TitanHold/winctl2rust`](https://github.com/TitanHold/winctl2rust/security/advisories/new) and select **Report a vulnerability** to submit a private advisory directly to maintainers.
 2. **Secondary Channel — Email:**  
    If Private Vulnerability Reporting is unavailable, email **security@titanhold.ca** with:
-   - Affected repository name, commit SHA (64-character SHA-256) or release tag
+   - Affected repository name, commit SHA (40-character SHA-1) or release tag
    - Clear description of the issue and potential impact
    - Minimal steps or proof-of-concept to reproduce
    - Any suggested remediation or patches

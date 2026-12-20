@@ -508,6 +508,11 @@ pub fn execute_ctl(
     backend: &dyn AudioBackend,
     parsed: &ParsedAudioCtlCommand,
 ) -> WinctlResult<AudioCtlExecutionResult> {
+    if let Some(enc) = parsed.save_file_encoding {
+        return Err(WinctlError::InvalidInput(format!(
+            "/SaveFileEncoding {enc:?} is not supported because no audio_ctl verb writes files"
+        )));
+    }
     let items = backend.list_audio_items()?;
     let item = resolve_audio_target(&items, parsed.verb.target())?.clone();
     let prev_defaults = collect_default_endpoints(&items);
@@ -951,6 +956,12 @@ impl ActionCommand for AudioCtlAction {
                 "audio_ctl requires 'command_line' or structured { verb, target }".to_string(),
             ));
         };
+
+        if let Some(enc) = parsed.save_file_encoding {
+            return Err(McpToolError::InvalidParams(format!(
+                "/SaveFileEncoding {enc:?} is not supported because no audio_ctl verb writes files"
+            )));
+        }
 
         if dry_run {
             let items = self.backend.list_audio_items().ok();

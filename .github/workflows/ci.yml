@@ -7,7 +7,7 @@ on:
     branches: [ "main" ]
   workflow_dispatch:
   schedule:
-    - cron: "0 9 * * 1"
+    - cron: "30 9 * * 1"
 
 env:
   CARGO_TERM_COLOR: always

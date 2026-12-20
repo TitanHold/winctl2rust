@@ -758,3 +758,87 @@ fn script_parser_rejects_path_traversal_and_nul_in_inifile_and_shortcut_folder()
         );
     }
 }
+
+#[test]
+fn cmd_script_dry_run_does_not_read_or_leak_existing_file_contents() {
+    use winctl2rust_cmd::script::ScriptAction;
+
+    let tmp = tempdir().unwrap();
+    let ini_path = tmp.path().join("secret.ini");
+    let secret_ini = "[Auth]\ntoken=SECRET_TOKEN_SHOULD_NOT_LEAK\n";
+    fs::write(&ini_path, secret_ini).unwrap();
+
+    let lnk_path = tmp.path().join("SecretLink.lnk");
+    let secret_lnk = b"SECRET_LNK_BYTES";
+    fs::write(&lnk_path, secret_lnk).unwrap();
+    let secret_lnk_hex = "5345435245545f4c4e4b5f4259544553";
+
+    let action = ScriptAction::new(Arc::new(IntegrationBackend::default()));
+    let script = format!(
+        "inifile setval \"{}\" \"Auth\" \"token\" \"redacted\"\nshortcut \"notepad.exe\" \"{}\" \"SecretLink\"",
+        ini_path.display(),
+        tmp.path().display()
+    );
+
+    let dry_res = action.execute(&json!({ "script": script }), true).unwrap();
+    let dry_json = dry_res.to_string();
+    assert!(!dry_json.contains("SECRET_TOKEN_SHOULD_NOT_LEAK"));
+    assert!(!dry_json.contains(secret_lnk_hex));
+    assert_eq!(dry_res["rollback_snapshot"]["restorable"], json!(false));
+
+    let steps = dry_res["rollback_snapshot"]["before_state"]["steps"]
+        .as_array()
+        .unwrap();
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0]["existed_before"], json!(true));
+    assert!(steps[0]["prior_content"].is_null());
+    assert_eq!(steps[0]["prior_truncated"], json!(true));
+    assert_eq!(steps[1]["existed_before"], json!(true));
+    assert!(steps[1]["prior_bytes_hex"].is_null());
+    assert_eq!(steps[1]["prior_truncated"], json!(true));
+
+    // Full snapshot capture remains intact when dry_run is false.
+    let live_res = action.execute(&json!({ "script": script }), false).unwrap();
+    assert_eq!(live_res["rollback_snapshot"]["restorable"], json!(true));
+    let live_steps = live_res["rollback_snapshot"]["before_state"]["steps"]
+        .as_array()
+        .unwrap();
+    assert_eq!(live_steps[0]["prior_content"], json!(secret_ini));
+    assert_eq!(live_steps[0]["prior_truncated"], json!(false));
+    assert_eq!(live_steps[1]["prior_bytes_hex"], json!(secret_lnk_hex));
+    assert_eq!(live_steps[1]["prior_truncated"], json!(false));
+}
+
+#[test]
+fn launch_profile_wait_timeout_ms_bounds_and_ini_parsing() {
+    use winctl2rust_cmd::run::{DEFAULT_WAIT_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS};
+
+    assert_eq!(DEFAULT_WAIT_TIMEOUT_MS, 60_000);
+    assert_eq!(MAX_WAIT_TIMEOUT_MS, 60_000);
+    assert_eq!(LaunchProfile::default().wait_timeout_ms, None);
+
+    let ok_ini = "ExePath=notepad.exe\nWaitForExit=true\nWaitTimeoutMs=500\n";
+    let parsed = parse_profile_ini(ok_ini).unwrap();
+    assert_eq!(parsed.wait_timeout_ms, Some(500));
+
+    let zero_timeout = LaunchProfile {
+        exe_path: "notepad.exe".to_string(),
+        wait_for_exit: true,
+        wait_timeout_ms: Some(0),
+        ..LaunchProfile::default()
+    };
+    assert!(matches!(zero_timeout.validate(), Err(WinctlError::InvalidInput(_))));
+
+    let over_timeout = LaunchProfile {
+        exe_path: "notepad.exe".to_string(),
+        wait_for_exit: true,
+        wait_timeout_ms: Some(MAX_WAIT_TIMEOUT_MS + 1),
+        ..LaunchProfile::default()
+    };
+    assert!(matches!(over_timeout.validate(), Err(WinctlError::InvalidInput(_))));
+
+    let action = RunLaunchAction::new(Arc::new(IntegrationBackend::default()));
+    let schema = action.input_schema();
+    assert_eq!(schema["properties"]["wait_timeout_ms"]["minimum"], json!(1));
+    assert_eq!(schema["properties"]["wait_timeout_ms"]["maximum"], json!(60_000));
+}

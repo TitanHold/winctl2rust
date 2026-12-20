@@ -86,6 +86,11 @@ impl WindowState {
     }
 }
 
+/// Default wait timeout when `LaunchProfile.wait_for_exit` is `true` (60 seconds).
+pub const DEFAULT_WAIT_TIMEOUT_MS: u32 = 60_000;
+/// Maximum allowed `LaunchProfile.wait_timeout_ms` bound (60 seconds).
+pub const MAX_WAIT_TIMEOUT_MS: u32 = 60_000;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LaunchProfile {
@@ -104,6 +109,7 @@ pub struct LaunchProfile {
     pub no_window: bool,
     pub detached: bool,
     pub wait_for_exit: bool,
+    pub wait_timeout_ms: Option<u32>,
 }
 
 impl Default for LaunchProfile {
@@ -124,6 +130,7 @@ impl Default for LaunchProfile {
             no_window: false,
             detached: false,
             wait_for_exit: false,
+            wait_timeout_ms: None,
         }
     }
 }
@@ -155,6 +162,13 @@ impl LaunchProfile {
             return Err(WinctlError::InvalidInput(
                 "LaunchProfile cannot set both new_console=true and detached=true".to_string(),
             ));
+        }
+        if let Some(ms) = self.wait_timeout_ms
+            && (ms == 0 || ms > MAX_WAIT_TIMEOUT_MS)
+        {
+            return Err(WinctlError::InvalidInput(format!(
+                "LaunchProfile.wait_timeout_ms {ms} must be within 1..={MAX_WAIT_TIMEOUT_MS}"
+            )));
         }
         for (k, v) in &self.env_overrides {
             if k.is_empty() || k.contains('=') || k.contains('\0') || v.contains('\0') {
@@ -398,6 +412,16 @@ pub fn parse_profile_ini(raw: &str) -> WinctlResult<LaunchProfile> {
             "nowindow" | "no_window" => profile.no_window = parse_bool_str(val)?,
             "detached" => profile.detached = parse_bool_str(val)?,
             "waitforexit" | "wait_for_exit" => profile.wait_for_exit = parse_bool_str(val)?,
+            "waittimeoutms" | "wait_timeout_ms" => {
+                if val.is_empty() {
+                    profile.wait_timeout_ms = None;
+                } else {
+                    let ms = val
+                        .parse::<u32>()
+                        .map_err(|_| WinctlError::ParseError(format!("invalid wait_timeout_ms '{val}'")))?;
+                    profile.wait_timeout_ms = Some(ms);
+                }
+            }
             _ => {}
         }
     }
@@ -549,7 +573,8 @@ fn run_profile_input_schema() -> Value {
             "new_console": { "type": "boolean" },
             "no_window": { "type": "boolean" },
             "detached": { "type": "boolean" },
-            "wait_for_exit": { "type": "boolean" }
+            "wait_for_exit": { "type": "boolean" },
+            "wait_timeout_ms": { "type": "integer", "minimum": 1, "maximum": 60000 }
         }
     })
 }
