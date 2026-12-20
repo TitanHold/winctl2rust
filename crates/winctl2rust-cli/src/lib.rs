@@ -959,13 +959,7 @@ fn handle_audio_ctl(cli: &Cli, bundle: &ToolBundle, args: &AudioCtlArgs) -> Resu
         let joined = args
             .ctl_args
             .iter()
-            .map(|t| {
-                if t.contains(char::is_whitespace) && !t.starts_with('"') {
-                    format!("\"{t}\"")
-                } else {
-                    t.clone()
-                }
-            })
+            .map(|t| quote_ctl_token(t))
             .collect::<Vec<_>>()
             .join(" ");
         (p, json!({ "command_line": joined }))
@@ -1663,6 +1657,23 @@ fn execute_cli_action(
             Err(err)
         }
     }
+}
+
+pub fn quote_ctl_token(tok: &str) -> String {
+    if !tok.is_empty() && !tok.chars().any(|c| c.is_whitespace() || c == '"') {
+        return tok.to_string();
+    }
+    let mut out = String::with_capacity(tok.len() + 2);
+    out.push('"');
+    for c in tok.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn parse_kv_pairs(raw: &[String], flag_name: &str) -> Result<BTreeMap<String, String>> {

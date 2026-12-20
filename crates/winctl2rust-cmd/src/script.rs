@@ -522,6 +522,7 @@ fn parse_command_tokens(tokens: &[String]) -> WinctlResult<ScriptCommand> {
                     "shortcut requires <target> <folder> <title>".to_string(),
                 ));
             }
+            validate_safe_path(&args[1], "shortcut folder")?;
             validate_shortcut_title(&args[2])?;
             let icon_idx = args
                 .get(6)
@@ -585,9 +586,10 @@ fn parse_command_tokens(tokens: &[String]) -> WinctlResult<ScriptCommand> {
                     "inifile delval requires <file> <section> <key>".to_string(),
                 ));
             }
+            let safe_file = validate_safe_path(&args[1], "inifile path")?;
             Ok(ScriptCommand::IniFile {
                 op,
-                file: PathBuf::from(&args[1]),
+                file: PathBuf::from(safe_file),
                 section: args[2].clone(),
                 key: args.get(3).cloned(),
                 value: args.get(4).cloned(),

@@ -501,11 +501,16 @@ impl ActionCommand for MonitorsApplyAction {
         let input: MonitorsApplyInput = serde_json::from_value(args.clone())
             .map_err(|e| McpToolError::InvalidParams(format!("invalid display_monitors_apply request: {e}")))?;
 
+        let validated_path = match input.path.as_deref() {
+            Some(raw) => Some(validate_safe_path(raw, "path").map_err(McpToolError::from)?),
+            None => None,
+        };
+
         let mut r4_args = Vec::new();
         if let Some(ref t) = input.target {
             r4_args.push(t.clone());
         }
-        if let Some(ref p) = input.path {
+        if let Some(ref p) = validated_path {
             r4_args.push(p.clone());
         }
         validate_r4_compliance(&input.operation, &r4_args).map_err(McpToolError::from)?;
@@ -566,7 +571,7 @@ impl ActionCommand for MonitorsApplyAction {
                 MonitorApplyOp::SetOrientation { target, orientation }
             }
             "save_config" => MonitorApplyOp::SaveConfig {
-                path: input.path.clone(),
+                path: validated_path.clone(),
                 format: input.format.clone(),
             },
             "load_config" => {
@@ -574,7 +579,7 @@ impl ActionCommand for MonitorsApplyAction {
                     p
                 } else if let Some(ref text) = input.profile_text {
                     parse_monitor_config_auto(text).map_err(McpToolError::from)?
-                } else if let Some(ref path) = input.path {
+                } else if let Some(ref path) = validated_path {
                     let content = fs::read_to_string(Path::new(path))
                         .map_err(|e| McpToolError::ExecutionFailed(format!("failed to read '{path}': {e}")))?;
                     parse_monitor_config_auto(&content).map_err(McpToolError::from)?

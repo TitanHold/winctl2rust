@@ -460,4 +460,39 @@ mod test_support_integration {
         let after = mock.tree_nodes.lock().unwrap()[2].clone();
         assert_eq!(before, after);
     }
+
+    #[test]
+    fn clip_hist_capture_current_rejects_excessive_timeout_ms() {
+        use winctl2rust_desktop::clip_hist::ClipHistControlAction;
+
+        let dir = tempdir().unwrap();
+        let mock = Arc::new(MockDesktopBackend::with_sample_data().with_clip_hist_db_path(dir.path().join("hist.db")));
+        let act = ClipHistControlAction::new(mock as Arc<dyn DesktopBackend>);
+
+        for dry_run in [true, false] {
+            let err = act
+                .execute(
+                    &json!({
+                        "operation": "capture_current",
+                        "wait_for_update": true,
+                        "timeout_ms": 60_001
+                    }),
+                    dry_run,
+                )
+                .unwrap_err();
+            assert_eq!(JsonRpcError::from(err).code, JsonRpcError::INVALID_PARAMS);
+        }
+
+        let ok = act
+            .execute(
+                &json!({
+                    "operation": "capture_current",
+                    "wait_for_update": true,
+                    "timeout_ms": 60_000
+                }),
+                true,
+            )
+            .unwrap();
+        assert_eq!(ok["dry_run"], json!(true));
+    }
 }

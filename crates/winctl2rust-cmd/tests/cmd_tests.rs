@@ -740,3 +740,21 @@ fn atnow_action_declares_privileged_mutating_risk_level() {
     let action = AtNowAction::new(Arc::new(IntegrationBackend::default()));
     assert_eq!(action.risk_level(), guap_mcp::ActionRiskLevel::PrivilegedMutating);
 }
+
+#[test]
+fn script_parser_rejects_path_traversal_and_nul_in_inifile_and_shortcut_folder() {
+    let vars = ScriptVars::new();
+    for bad_path in ["../escape.ini", "sub\\..\\escape.ini", "bad\0.ini", ""] {
+        let escaped = bad_path.replace('\\', "\\\\");
+        let ini_line = format!("inifile setval \"{escaped}\" sec key val");
+        assert!(
+            matches!(parse_script(&ini_line, &vars), Err(WinctlError::InvalidInput(_))),
+            "expected InvalidInput for inifile path {bad_path:?}"
+        );
+        let lnk_line = format!("shortcut notepad.exe \"{escaped}\" MyLink");
+        assert!(
+            matches!(parse_script(&lnk_line, &vars), Err(WinctlError::InvalidInput(_))),
+            "expected InvalidInput for shortcut folder {bad_path:?}"
+        );
+    }
+}
