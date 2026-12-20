@@ -3,7 +3,7 @@
 All notable changes to `winctl2rust` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and releases follow **GUAP Policy G10** (`YYYY.MM.DD-<h4 >` Git tags; Cargo SemVer `YYYY.M.D+<h4 >`).
+and releases follow **GUAP Policy G10** (`YYYY.MM.DD-<h4>` Git tags; Cargo SemVer `YYYY.M.D+<h4>`).
 
 ## [Unreleased]
 
@@ -13,7 +13,7 @@ and releases follow **GUAP Policy G10** (`YYYY.MM.DD-<h4 >` Git tags; Cargo SemV
   - Aligned MCP schemas and parsers for flat `LaunchProfile` keys (`cmd_run`, `cmd_run_validate`), structured `run_at` objects without `when` (`cmd_atnow`), and mixed audio control arguments (`audio_view_control`, `audio_ctl`).
   - Implemented **14** compensating `ActionCommand::rollback()` handlers across `audio` (4), `cmd` (`cmd_script`, `cmd_atnow`), `display` (2), and `desktop` (6), while **2** irreversible actions (`cmd_run`, `cmd_from_proc`) emit `restorable: false` snapshots.
   - Added **4** mid-flight batch recovery paths on partial failure: `cmd_script` and `audio_wheel` (reverse-order rollback of completed steps), `desktop_clip_hist_control` `capture_current` (atomic multi-format SQLite insert via `insert_entries_atomic`), and `display_monitors_apply` (`apply_staged_display_sequence` rollback on stage/commit failure).
-- **Automated Security Scanning & Policy G10 Releases**: Added `.github/workflows/codeql.yml` (CodeQL static analysis for Rust and GitHub Actions), enforced `cargo-deny` (`advisories bans licenses sources`), standardized workspace MSRV to Rust `1.89`, and aligned `.github/workflows/release.yml` to Policy G10 (`YYYY.MM.DD-<h4 >`) tags with protected `release-approval` environments.
+- **Automated Security Scanning & Policy G10 Releases**: Added `.github/workflows/codeql.yml` (CodeQL static analysis for Rust and GitHub Actions), enforced `cargo-deny` (`advisories bans licenses sources`), standardized workspace MSRV to Rust `1.89`, and aligned `.github/workflows/release.yml` to Policy G10 (`YYYY.MM.DD-<h4>`) tags with protected `release-approval` environments.
 
 ## [0.1.0] - 2026-11-23
 
