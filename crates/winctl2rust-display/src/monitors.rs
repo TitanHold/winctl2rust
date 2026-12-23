@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -580,7 +581,8 @@ impl ActionCommand for MonitorsApplyAction {
                 } else if let Some(ref text) = input.profile_text {
                     parse_monitor_config_auto(text).map_err(McpToolError::from)?
                 } else if let Some(ref path) = validated_path {
-                    let content = fs::read_to_string(Path::new(path))
+                    const MAX_MONITOR_CONFIG_BYTES: usize = 1024 * 1024;
+                    let content = read_bounded_utf8_file(Path::new(path), MAX_MONITOR_CONFIG_BYTES)
                         .map_err(|e| McpToolError::ExecutionFailed(format!("failed to read '{path}': {e}")))?;
                     parse_monitor_config_auto(&content).map_err(McpToolError::from)?
                 } else {
@@ -603,11 +605,15 @@ impl ActionCommand for MonitorsApplyAction {
         };
 
         if let MonitorApplyOp::SaveConfig { ref path, ref format } = parsed_op {
-            let (prior_file, save_restorable) = capture_save_config_prior_file(path.as_deref());
+            let (prior_file, save_restorable) = capture_save_config_prior_file(path.as_deref(), !dry_run);
             let target_label = path.clone().unwrap_or_else(|| "save_config:stdout".to_string());
             let restore_hint = match path {
                 Some(p) if save_restorable => {
                     format!("Restore or delete monitor profile file '{p}' using captured before_state")
+                }
+                Some(_) if dry_run => {
+                    "Dry-run omits pre-existing file contents; execute with dry_run=false to capture a restorable snapshot"
+                        .to_string()
                 }
                 Some(p) => {
                     format!("Existing monitor profile file '{p}' exceeded 64 KiB or was unreadable; restore manually")
@@ -713,7 +719,21 @@ impl ActionCommand for MonitorsApplyAction {
     }
 }
 
-fn capture_save_config_prior_file(path: Option<&str>) -> (Option<Value>, bool) {
+const MAX_SAVE_CONFIG_SNAPSHOT_BYTES: usize = 65_536;
+
+fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> Result<String, String> {
+    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() > max_bytes {
+        return Err(format!("file exceeds maximum size limit ({max_bytes} bytes)"));
+    }
+    String::from_utf8(buf).map_err(|e| format!("file is not valid UTF-8: {e}"))
+}
+
+fn capture_save_config_prior_file(path: Option<&str>, capture_file_contents: bool) -> (Option<Value>, bool) {
     let Some(p) = path else {
         return (None, true);
     };
@@ -729,12 +749,13 @@ fn capture_save_config_prior_file(path: Option<&str>) -> (Option<Value>, bool) {
             true,
         );
     }
-    let (prior_content, prior_truncated) = match fs::read(Path::new(p)) {
-        Ok(bytes) if bytes.len() <= 65_536 => match String::from_utf8(bytes) {
+    let (prior_content, prior_truncated) = if !capture_file_contents {
+        (None, true)
+    } else {
+        match read_bounded_utf8_file(Path::new(p), MAX_SAVE_CONFIG_SNAPSHOT_BYTES) {
             Ok(s) => (Some(s), false),
             Err(_) => (None, true),
-        },
-        _ => (None, true),
+        }
     };
     let restorable = prior_content.is_some();
     (

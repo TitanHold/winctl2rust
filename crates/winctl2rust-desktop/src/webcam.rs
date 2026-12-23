@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -8,6 +9,7 @@ use guap_table::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use winctl2rust_core::{
     WinctlError, WinctlResult, dry_run_preview_with_snapshot, record_and_attach_rollback_snapshot,
     validate_r4_compliance,
@@ -471,11 +473,11 @@ impl ActionCommand for WebcamCaptureAction {
 
         let out_p = Path::new(&output_path);
         let existed_before = out_p.exists();
-        let prior_meta = if existed_before {
-            fs::read(out_p).ok().map(|b| {
+        let prior_meta = if existed_before && !dry_run {
+            hash_regular_file_streaming(out_p).map(|(size_bytes, sha256)| {
                 json!({
-                    "size_bytes": b.len(),
-                    "sha256": sha256_hex(&b),
+                    "size_bytes": size_bytes,
+                    "sha256": sha256,
                 })
             })
         } else {
@@ -483,6 +485,10 @@ impl ActionCommand for WebcamCaptureAction {
         };
         let restore_hint = if !existed_before {
             format!("Delete newly created capture image '{output_path}'")
+        } else if dry_run {
+            format!(
+                "Dry-run omits pre-existing file hash; '{output_path}' already exists and overwriting is non-restorable"
+            )
         } else {
             format!("File '{output_path}' existed prior to capture; restore from backup using before_state.prior_file")
         };
@@ -546,4 +552,30 @@ impl ActionCommand for WebcamCaptureAction {
             snapshot,
         )
     }
+}
+
+fn hash_regular_file_streaming(path: &Path) -> Option<(u64, String)> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut file = fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    let mut total: u64 = 0;
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    Some((total, hex))
 }
