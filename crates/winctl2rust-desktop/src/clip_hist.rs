@@ -7,7 +7,7 @@ use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError, RollbackSnapshot, R
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, TableData, TableError, TableProvider, TableQuery, TableSchema, apply_query,
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use winctl2rust_core::{
@@ -85,6 +85,29 @@ impl ClipboardArchive {
             .map_err(|e| WinctlError::Io(std::io::Error::other(format!("sqlite open '{}': {e}", path.display()))))?;
         Self::init_schema(&conn)?;
         Ok(Self { conn })
+    }
+
+    pub fn open_read_only(path: &Path) -> WinctlResult<Self> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags).map_err(|e| {
+            WinctlError::Io(std::io::Error::other(format!(
+                "sqlite read-only open '{}': {e}",
+                path.display()
+            )))
+        })?;
+        Ok(Self { conn })
+    }
+
+    pub fn has_entries_table(&self) -> WinctlResult<bool> {
+        let exists: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'clipboard_entries')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| WinctlError::Io(std::io::Error::other(format!("sqlite schema probe: {e}"))))?;
+        Ok(exists)
     }
 
     pub fn open_in_memory() -> WinctlResult<Self> {
@@ -666,7 +689,13 @@ impl TableProvider for ClipHistTableProvider {
         if !db_path.exists() {
             return apply_query(&self.schema(), &[], req);
         }
-        let archive = ClipboardArchive::open(&db_path).map_err(|e| TableError::Provider(e.to_string()))?;
+        let archive = ClipboardArchive::open_read_only(&db_path).map_err(|e| TableError::Provider(e.to_string()))?;
+        if !archive
+            .has_entries_table()
+            .map_err(|e| TableError::Provider(e.to_string()))?
+        {
+            return apply_query(&self.schema(), &[], req);
+        }
         let entries = archive
             .list_entries()
             .map_err(|e| TableError::Provider(e.to_string()))?;
@@ -1166,27 +1195,17 @@ impl ActionCommand for ClipHistControlAction {
                         !any_truncated,
                     )
                 }
-                ParsedClipHistOp::Delete { entry_id } => {
-                    let prior_entry = if db_path.exists() {
-                        ClipboardArchive::open(&db_path)
-                            .ok()
-                            .and_then(|arc| arc.get_entry(*entry_id).ok().flatten())
-                    } else {
-                        None
-                    };
-                    let restorable = prior_entry.as_ref().is_some_and(|e| e.payload.len() <= 65_536);
-                    let prior_json = prior_entry.as_ref().map(deleted_entry_to_json);
-                    (
-                        format!("entry:{entry_id}"),
-                        json!({
-                            "operation": "delete",
-                            "db_path": db_path,
-                            "deleted_entry": prior_json,
-                        }),
-                        "Re-insert deleted clipboard entry from before_state.deleted_entry".to_string(),
-                        restorable,
-                    )
-                }
+                ParsedClipHistOp::Delete { entry_id } => (
+                    format!("entry:{entry_id}"),
+                    json!({
+                        "operation": "delete",
+                        "db_path": db_path,
+                        "deleted_entry": Value::Null,
+                    }),
+                    "Dry-run omits clipboard archive entry contents; execute with dry_run=false to capture a restorable snapshot"
+                        .to_string(),
+                    false,
+                ),
                 ParsedClipHistOp::Clear => (
                     db_path.display().to_string(),
                     json!({

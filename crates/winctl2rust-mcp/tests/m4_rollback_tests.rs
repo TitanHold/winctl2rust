@@ -2,6 +2,7 @@ use std::fs;
 use std::sync::Arc;
 
 use guap_mcp::{JsonRpcError, McpServerRegistry, PolicyMode, RollbackSnapshot, RollbackStore};
+use guap_table::TableProvider;
 use serde_json::{Value, json};
 use tempfile::tempdir;
 use winctl2rust_audio::app_config::{
@@ -1614,4 +1615,190 @@ fn regression_rollback_rejects_path_traversal_in_before_state() {
             "expected -32602 or -32003 for traversal snapshot {action_id}, got {rpc_err:?}"
         );
     }
+}
+
+#[test]
+fn regression_dry_run_never_reads_or_mutates_existing_files_or_sqlite_dbs() {
+    let h = setup_harness();
+    let dry_reg = build_registry_from_bundle(PolicyMode::DryRunOnly, &h.bundle);
+    let allow_reg = build_registry_from_bundle(PolicyMode::AllowMutating, &h.bundle);
+
+    // 1. display_monitors_apply(save_config) dry_run=true must NOT read pre-existing file contents
+    let secret_cfg = h.root.join("secret_monitors.ini");
+    fs::write(&secret_cfg, "TOP_SECRET_MONITOR_FILE_CONTENT").unwrap();
+    let dry_save = dry_reg
+        .dispatch(
+            "display_monitors_apply",
+            &json!({
+                "operation": "save_config",
+                "path": secret_cfg.display().to_string(),
+                "format": "ini",
+                "dry_run": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(dry_save["dry_run"], json!(true));
+    assert_eq!(dry_save["applied"], json!(false));
+    assert_eq!(dry_save["rollback_snapshot"]["restorable"], json!(false));
+    assert_eq!(
+        dry_save["rollback_snapshot"]["before_state"]["prior_file"]["existed_before"],
+        json!(true)
+    );
+    assert!(
+        dry_save["rollback_snapshot"]["before_state"]["prior_file"]["prior_content"].is_null(),
+        "dry_run save_config must not embed prior_content"
+    );
+    assert_eq!(
+        dry_save["rollback_snapshot"]["before_state"]["prior_file"]["prior_truncated"],
+        json!(true)
+    );
+    assert!(
+        !dry_save.to_string().contains("TOP_SECRET_MONITOR_FILE_CONTENT"),
+        "dry_run save_config leaked pre-existing file contents"
+    );
+
+    // Live save_config still captures prior_content and rolls back cleanly
+    let live_save = call_tool_jsonrpc(
+        &allow_reg,
+        "display_monitors_apply",
+        json!({
+            "operation": "save_config",
+            "path": secret_cfg.display().to_string(),
+            "format": "ini",
+            "dry_run": false,
+            "confirm_destructive": true
+        }),
+    );
+    assert_eq!(live_save["rollback_snapshot"]["restorable"], json!(true));
+    assert_eq!(
+        live_save["rollback_snapshot"]["before_state"]["prior_file"]["prior_content"],
+        json!("TOP_SECRET_MONITOR_FILE_CONTENT")
+    );
+    let rb_save = call_rollback_jsonrpc(&allow_reg, &live_save["rollback_snapshot"], false, true);
+    assert_eq!(rb_save["result"]["isError"], json!(false));
+    assert_eq!(
+        fs::read_to_string(&secret_cfg).unwrap(),
+        "TOP_SECRET_MONITOR_FILE_CONTENT"
+    );
+
+    // 2. desktop_webcam_capture dry_run=true must NOT read/hash pre-existing files
+    let existing_img = h.root.join("existing_capture.bmp");
+    let existing_bytes = b"PREEXISTING_SECRET_BYTES";
+    fs::write(&existing_img, existing_bytes).unwrap();
+    let expected_sha = sha256_hex(existing_bytes);
+
+    let dry_cam = dry_reg
+        .dispatch(
+            "desktop_webcam_capture",
+            &json!({
+                "device_index": 0,
+                "output_path": existing_img.display().to_string(),
+                "format": "bmp",
+                "dry_run": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(dry_cam["dry_run"], json!(true));
+    assert_eq!(dry_cam["rollback_snapshot"]["restorable"], json!(false));
+    assert_eq!(
+        dry_cam["rollback_snapshot"]["before_state"]["existed_before"],
+        json!(true)
+    );
+    assert!(
+        dry_cam["rollback_snapshot"]["before_state"]["prior_file"].is_null(),
+        "dry_run webcam capture must not hash pre-existing file"
+    );
+    assert!(
+        !dry_cam.to_string().contains(&expected_sha),
+        "dry_run webcam capture leaked pre-existing file SHA-256"
+    );
+
+    // Live webcam capture overwriting an existing file still computes streaming size & SHA-256
+    let live_cam = call_tool_jsonrpc(
+        &allow_reg,
+        "desktop_webcam_capture",
+        json!({
+            "device_index": 0,
+            "output_path": existing_img.display().to_string(),
+            "format": "bmp",
+            "dry_run": false,
+            "confirm_destructive": true
+        }),
+    );
+    assert_eq!(live_cam["rollback_snapshot"]["restorable"], json!(false));
+    assert_eq!(
+        live_cam["rollback_snapshot"]["before_state"]["prior_file"]["size_bytes"],
+        json!(existing_bytes.len())
+    );
+    assert_eq!(
+        live_cam["rollback_snapshot"]["before_state"]["prior_file"]["sha256"],
+        json!(expected_sha)
+    );
+
+    // 3. desktop_clip_hist_control(delete) dry_run=true must NOT mutate an existing 0-byte file into a SQLite DB
+    let untouched_empty = h.root.join("untouched_empty.dat");
+    fs::write(&untouched_empty, b"").unwrap();
+    let dry_del_empty = dry_reg
+        .dispatch(
+            "desktop_clip_hist_control",
+            &json!({
+                "operation": "delete",
+                "entry_id": 1,
+                "db_path": untouched_empty.display().to_string(),
+                "dry_run": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(dry_del_empty["dry_run"], json!(true));
+    assert_eq!(dry_del_empty["rollback_snapshot"]["restorable"], json!(false));
+    assert!(dry_del_empty["rollback_snapshot"]["before_state"]["deleted_entry"].is_null());
+    assert_eq!(
+        fs::metadata(&untouched_empty).unwrap().len(),
+        0,
+        "dry_run delete must not initialize or mutate existing target file on disk"
+    );
+
+    // 4. desktop_clip_hist_control(delete) dry_run=true must NOT leak entry payloads from an existing archive DB
+    let archive = ClipboardArchive::open(&h.db_path).unwrap();
+    let secret_entry = archive
+        .insert_entry(1, "CF_TEXT", b"TOP_SECRET_CLIPBOARD_TOKEN\0", "vault.exe")
+        .unwrap();
+    let dry_del_secret = dry_reg
+        .dispatch(
+            "desktop_clip_hist_control",
+            &json!({
+                "operation": "delete",
+                "entry_id": secret_entry.entry_id,
+                "db_path": h.db_path.display().to_string(),
+                "dry_run": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(dry_del_secret["rollback_snapshot"]["restorable"], json!(false));
+    assert!(dry_del_secret["rollback_snapshot"]["before_state"]["deleted_entry"].is_null());
+    assert!(
+        !dry_del_secret.to_string().contains("TOP_SECRET_CLIPBOARD_TOKEN"),
+        "dry_run delete leaked clipboard archive text preview"
+    );
+    assert!(
+        !dry_del_secret
+            .to_string()
+            .contains(&winctl2rust_desktop::clip_hist::encode_hex_lower(
+                b"TOP_SECRET_CLIPBOARD_TOKEN\0"
+            )),
+        "dry_run delete leaked clipboard archive payload_hex"
+    );
+
+    // 5. Read-only desktop_clip_hist TableProvider must NOT mutate an existing 0-byte file
+    let ro_provider = winctl2rust_desktop::clip_hist::ClipHistTableProvider::with_archive_path(
+        Arc::clone(&h.desktop) as Arc<dyn DesktopBackend>,
+        untouched_empty.clone(),
+    );
+    let rows = ro_provider.query(&guap_table::TableQuery::default()).unwrap();
+    assert!(rows.rows.is_empty());
+    assert_eq!(
+        fs::metadata(&untouched_empty).unwrap().len(),
+        0,
+        "read-only ClipHistTableProvider::query must not mutate disk"
+    );
 }
