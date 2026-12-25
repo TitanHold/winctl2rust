@@ -18,7 +18,7 @@ Ready-to-submit **WinGet** & **Linux Homebrew** manifests live in [`packaging/`]
 <!-- GUAP-ALPHA-START -->
 ## v1 Alpha Pre-Release & Screenshots
 
-- **Initial v1 Alpha Release (`2026.12.15-778c`)**: [WinCtl2Rust v1 Alpha (2026.12.15-778c)](https://github.com/TitanHold/winctl2rust/releases/tag/2026.12.15-778c) *(Windows `x86_64` static CRT + Linux `x86_64`; clean-OS Windows Sandbox verified in `gate-20261215092540`)*.
+- **Initial v1 Alpha Release (`2026.12.20-adc8`)**: [WinCtl2Rust v1 Alpha (2026.12.20-adc8)](https://github.com/TitanHold/winctl2rust/releases/tag/2026.12.20-adc8) *(Windows `x86_64` static CRT + Linux `x86_64`; clean-OS Windows Sandbox verified in `gate-20261215092540`)*.
 
 | Native Win32 (`winctl2rust-win32.exe`) | Cross-Platform Iced 0.14 (`winctl2rust-iced`) |
 | :---: | :---: |
