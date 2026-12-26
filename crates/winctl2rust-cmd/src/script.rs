@@ -935,12 +935,7 @@ pub fn apply_ini_operation(
         }
     }
 
-    if let Some(parent) = file.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(file, rendered)?;
+    winctl2rust_core::write_bytes_atomic_no_symlink(file, rendered.as_bytes(), "inifile.file")?;
     Ok(())
 }
 
@@ -1128,6 +1123,31 @@ impl ActionCommand for ScriptAction {
         true
     }
 
+    fn write_target_paths(&self, args: &Value) -> Vec<PathBuf> {
+        let Some(script) = args.get("script").and_then(Value::as_str) else {
+            return Vec::new();
+        };
+        let vars = extract_vars(args).unwrap_or_default();
+        let Ok(parsed) = parse_script(script, &vars) else {
+            // Fail-closed: if script fails to parse, return no extra paths here (execute will reject it).
+            return Vec::new();
+        };
+        let mut paths = Vec::new();
+        for step in parsed {
+            match step.command {
+                ScriptCommand::IniFile { file, .. } => paths.push(file),
+                ScriptCommand::Shortcut { folder, title, .. } => {
+                    let mut lnk_path = PathBuf::from(&folder);
+                    lnk_path.push(format!("{title}.lnk"));
+                    paths.push(lnk_path);
+                    paths.push(PathBuf::from(folder));
+                }
+                _ => {}
+            }
+        }
+        paths
+    }
+
     fn rollback(&self, snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, McpToolError> {
         if snapshot.action != self.command_id() {
             return Err(McpToolError::InvalidParams(format!(
@@ -1286,9 +1306,9 @@ fn build_script_before_snapshot(
     for step in parsed {
         let before = match &step.command {
             ScriptCommand::IniFile { file, section, key, .. } => {
-                let existed = file.exists();
+                let existed = fs::symlink_metadata(file).is_ok();
                 let (prior_content, prior_truncated) = if existed {
-                    if !capture_file_contents {
+                    if !capture_file_contents || winctl2rust_core::ensure_no_symlink_components(file, "file").is_err() {
                         (None, true)
                     } else {
                         match fs::read(file) {
@@ -1319,9 +1339,11 @@ fn build_script_before_snapshot(
             ScriptCommand::Shortcut { folder, title, .. } => {
                 let mut lnk_path = PathBuf::from(folder);
                 lnk_path.push(format!("{title}.lnk"));
-                let existed = lnk_path.exists();
+                let existed = fs::symlink_metadata(&lnk_path).is_ok();
                 let (prior_bytes_hex, prior_truncated) = if existed {
-                    if !capture_file_contents {
+                    if !capture_file_contents
+                        || winctl2rust_core::ensure_no_symlink_components(&lnk_path, "lnk_path").is_err()
+                    {
                         (None, true)
                     } else {
                         match fs::read(&lnk_path) {
@@ -1455,16 +1477,11 @@ fn revert_script_step(step: &Value) -> Result<Value, McpToolError> {
                     .get("prior_content")
                     .and_then(Value::as_str)
                     .ok_or_else(|| McpToolError::InvalidParams("inifile step missing 'prior_content'".to_string()))?;
-                if let Some(parent) = path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    fs::create_dir_all(parent)
-                        .map_err(|e| McpToolError::ExecutionFailed(format!("failed creating parent dir: {e}")))?;
-                }
-                fs::write(path, content)
+                winctl2rust_core::write_bytes_atomic_no_symlink(path, content.as_bytes(), "file")
                     .map_err(|e| McpToolError::ExecutionFailed(format!("failed restoring INI '{file}': {e}")))?;
                 Ok(json!({ "verb": "inifile", "file": file, "action": "restored_prior_content" }))
             } else {
+                winctl2rust_core::ensure_no_symlink_components(path, "file").map_err(McpToolError::from)?;
                 let removed = match fs::remove_file(path) {
                     Ok(()) => true,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
@@ -1495,17 +1512,12 @@ fn revert_script_step(step: &Value) -> Result<Value, McpToolError> {
                     McpToolError::InvalidParams("shortcut step missing 'prior_bytes_hex'".to_string())
                 })?;
                 let bytes = decode_hex(hex)?;
-                if let Some(parent) = path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    fs::create_dir_all(parent)
-                        .map_err(|e| McpToolError::ExecutionFailed(format!("failed creating parent dir: {e}")))?;
-                }
-                fs::write(path, bytes).map_err(|e| {
+                winctl2rust_core::write_bytes_atomic_no_symlink(path, &bytes, "lnk_path").map_err(|e| {
                     McpToolError::ExecutionFailed(format!("failed restoring shortcut '{lnk_path}': {e}"))
                 })?;
                 Ok(json!({ "verb": "shortcut", "lnk_path": lnk_path, "action": "restored_prior_bytes" }))
             } else {
+                winctl2rust_core::ensure_no_symlink_components(path, "lnk_path").map_err(McpToolError::from)?;
                 let removed = match fs::remove_file(path) {
                     Ok(()) => true,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
