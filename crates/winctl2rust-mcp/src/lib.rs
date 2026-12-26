@@ -36,7 +36,9 @@ pub fn collect_default_bundle_with_rollback_store(rollback_store: Arc<RollbackSt
 }
 
 pub fn build_registry_from_bundle(policy: PolicyMode, bundle: &ToolBundle) -> McpServerRegistry {
-    let mut registry = McpServerRegistry::new(policy).with_server_info(SERVER_NAME, SERVER_VERSION);
+    let mut registry = McpServerRegistry::new(policy)
+        .with_server_info(SERVER_NAME, SERVER_VERSION)
+        .with_rollback_store(Arc::clone(&bundle.rollback_store));
     bundle.register_into(&mut registry);
     registry
 }
@@ -63,7 +65,17 @@ pub fn run_stdio_server_with_rollback_store(
     policy: PolicyMode,
     rollback_store: Arc<RollbackStore>,
 ) -> anyhow::Result<()> {
-    build_registry_with_rollback_store(policy, rollback_store).serve_stdio()
+    run_stdio_server_with_options(policy, rollback_store, Vec::new())
+}
+
+pub fn run_stdio_server_with_options(
+    policy: PolicyMode,
+    rollback_store: Arc<RollbackStore>,
+    protected_roots: Vec<std::path::PathBuf>,
+) -> anyhow::Result<()> {
+    build_registry_with_rollback_store(policy, rollback_store)
+        .with_protected_roots(protected_roots)
+        .serve_stdio()
 }
 
 #[cfg(test)]
@@ -588,5 +600,72 @@ mod tests {
         for id in &recorded_ids {
             assert!(reloaded.get(id).unwrap().is_some(), "persisted snapshot '{id}' missing");
         }
+    }
+
+    #[test]
+    fn registry_wires_rollback_store_and_blocks_cmd_script_protected_roots() {
+        let rb_dir = tempdir().unwrap();
+        let store = Arc::new(RollbackStore::with_dir(rb_dir.path()).unwrap());
+        let (bundle, _ctx) = build_mock_bundle_with_store(Arc::clone(&store));
+        let protected = tempdir().unwrap();
+        let protected_ini = protected.path().join("blocked.ini");
+
+        let registry = build_registry_from_bundle(PolicyMode::AllowMutating, &bundle)
+            .with_protected_roots(vec![protected.path().to_path_buf()]);
+
+        // cmd_script inifile targeting a protected root must be blocked by guap-mcp's write gate.
+        let script = format!("inifile setval \"{}\" sec key val", protected_ini.display());
+        let err = registry
+            .dispatch(
+                "cmd_script",
+                &json!({ "script": script, "confirm_destructive": true, "dry_run": false }),
+            )
+            .unwrap_err();
+        assert!(
+            err.message.to_ascii_lowercase().contains("protected"),
+            "expected protected-root refusal, got: {err:?}"
+        );
+
+        // Confirm RollbackStore is wired into the registry by executing a mutation and redeeming
+        // its persisted receipt across a fresh registry restart (single-use consumption).
+        let ok_dir = tempfile::tempdir().unwrap();
+        let ok_ini = ok_dir.path().join("ok.ini");
+        let ok_res = registry
+            .dispatch(
+                "cmd_script",
+                &json!({
+                    "script": format!("inifile setval \"{}\" sec key val", ok_ini.display()),
+                    "confirm_destructive": true,
+                    "dry_run": false
+                }),
+            )
+            .unwrap();
+        let snap = ok_res["rollback_snapshot"].clone();
+        let snap_id = snap["snapshot_id"].as_str().unwrap().to_string();
+        assert!(store.get(&snap_id).unwrap().is_some());
+
+        let store2 = Arc::new(RollbackStore::with_dir(rb_dir.path()).unwrap());
+        let (bundle2, _ctx2) = build_mock_bundle_with_store(Arc::clone(&store2));
+        let reg2 = build_registry_from_bundle(PolicyMode::AllowMutating, &bundle2);
+        let rb_resp = reg2
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 77,
+                "method": "guap/rollback",
+                "params": {
+                    "snapshot": snap,
+                    "confirm_destructive": true,
+                    "dry_run": false
+                }
+            }))
+            .unwrap();
+        assert!(
+            rb_resp.get("result").is_some(),
+            "expected cross-restart rollback success: {rb_resp}"
+        );
+        assert!(
+            store2.get(&snap_id).unwrap().is_none(),
+            "expected consumed receipt deleted from disk"
+        );
     }
 }

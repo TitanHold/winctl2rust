@@ -6,7 +6,7 @@ use std::sync::Arc;
 use clap::Parser;
 use guap_mcp::{PolicyMode, RollbackStore};
 use winctl2rust_core::init_logging;
-use winctl2rust_mcp::{get_tools_manifest, run_stdio_server_with_rollback_store};
+use winctl2rust_mcp::{get_tools_manifest, run_stdio_server_with_options};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -30,6 +30,10 @@ struct McpCliArgs {
     /// Directory where RollbackSnapshot JSON receipts are persisted across restarts
     #[arg(long, value_name = "PATH")]
     rollback_dir: Option<PathBuf>,
+
+    /// Protected root directory that mutating actions must never write into (repeatable)
+    #[arg(long = "protected-root", value_name = "PATH")]
+    protected_roots: Vec<PathBuf>,
 
     /// Logging verbosity written strictly to stderr (error, warn, info, debug, trace)
     #[arg(long, default_value = "warn")]
@@ -56,7 +60,7 @@ fn main() -> anyhow::Result<()> {
         None => Arc::new(RollbackStore::in_memory()),
     };
 
-    run_stdio_server_with_rollback_store(policy, rollback_store)
+    run_stdio_server_with_options(policy, rollback_store, args.protected_roots)
 }
 
 #[cfg(test)]

@@ -499,6 +499,7 @@ impl CmdBackend for Win32CmdBackend {
                 let safe_title = validate_shortcut_title(title)?;
                 let mut lnk_path = PathBuf::from(folder);
                 lnk_path.push(format!("{safe_title}.lnk"));
+                winctl2rust_core::ensure_no_symlink_components(&lnk_path, "shortcut.lnk_path")?;
                 let persist: IPersistFile = link.cast().map_err(|e| map_win32_err(e, "IPersistFile cast"))?;
                 let path_h = HSTRING::from(lnk_path.to_string_lossy().as_ref());
                 // SAFETY: `persist` is a valid `IPersistFile` interface and `path_h` is a NUL-terminated UTF-16 path.

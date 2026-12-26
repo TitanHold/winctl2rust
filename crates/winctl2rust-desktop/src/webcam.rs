@@ -472,7 +472,8 @@ impl ActionCommand for WebcamCaptureAction {
         let device_index = input.device_index.unwrap_or(0);
 
         let out_p = Path::new(&output_path);
-        let existed_before = out_p.exists();
+        winctl2rust_core::ensure_no_symlink_components(out_p, "output_path").map_err(McpToolError::from)?;
+        let existed_before = fs::symlink_metadata(out_p).is_ok();
         let prior_meta = if existed_before && !dry_run {
             hash_regular_file_streaming(out_p).map(|(size_bytes, sha256)| {
                 json!({
@@ -526,13 +527,7 @@ impl ActionCommand for WebcamCaptureAction {
             StillImageFormat::Bmp => encode_bmp_24(&frame).map_err(McpToolError::from)?,
             StillImageFormat::Ppm => encode_ppm_p6(&frame).map_err(McpToolError::from)?,
         };
-        if let Some(parent) = out_p.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)
-                .map_err(|e| McpToolError::ExecutionFailed(format!("failed to create directory: {e}")))?;
-        }
-        fs::write(out_p, &encoded)
+        winctl2rust_core::write_bytes_atomic_no_symlink(out_p, &encoded, "output_path")
             .map_err(|e| McpToolError::ExecutionFailed(format!("failed to write '{output_path}': {e}")))?;
 
         record_and_attach_rollback_snapshot(

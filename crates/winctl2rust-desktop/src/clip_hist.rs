@@ -74,13 +74,20 @@ pub struct ClipboardArchive {
     conn: Connection,
 }
 
+/// Maximum size (128 MiB) of a clipboard JSON archive read during `import_json`.
+pub const MAX_CLIP_IMPORT_JSON_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum raw byte preview prefix attached to `desktop_clip_hist` table rows.
+const MAX_ROW_RAW_BYTES_PREVIEW: usize = 4096;
+
 impl ClipboardArchive {
     pub fn open(path: &Path) -> WinctlResult<Self> {
+        winctl2rust_core::ensure_no_symlink_components(path, "db_path")?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)?;
         }
+        winctl2rust_core::ensure_no_symlink_components(path, "db_path")?;
         let conn = Connection::open(path)
             .map_err(|e| WinctlError::Io(std::io::Error::other(format!("sqlite open '{}': {e}", path.display()))))?;
         Self::init_schema(&conn)?;
@@ -316,6 +323,62 @@ impl ClipboardArchive {
         Ok(removed)
     }
 
+    /// Lists clipboard archive entry metadata without materializing full BLOB payloads.
+    pub fn list_entry_summaries(&self) -> WinctlResult<Vec<ClipHistEntry>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT entry_id, captured_at, format_id, format_name, size_bytes, text_preview, sha256, source_app
+                 FROM clipboard_entries
+                 ORDER BY entry_id DESC",
+            )
+            .map_err(|e| WinctlError::Io(std::io::Error::other(format!("sqlite prepare: {e}"))))?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                let entry_id_i: i64 = row.get(0)?;
+                let captured_s: String = row.get(1)?;
+                let format_id_i: i64 = row.get(2)?;
+                let format_name: String = row.get(3)?;
+                let size_i: i64 = row.get(4)?;
+                let text_preview: String = row.get(5)?;
+                let sha256: String = row.get(6)?;
+                let source_app: String = row.get(7)?;
+                Ok((
+                    entry_id_i,
+                    captured_s,
+                    format_id_i,
+                    format_name,
+                    size_i,
+                    text_preview,
+                    sha256,
+                    source_app,
+                ))
+            })
+            .map_err(|e| WinctlError::Io(std::io::Error::other(format!("sqlite query: {e}"))))?;
+
+        let mut out = Vec::new();
+        for item in rows {
+            let (entry_id_i, captured_s, format_id_i, format_name, size_i, text_preview, sha256, source_app) =
+                item.map_err(|e| WinctlError::Io(std::io::Error::other(format!("sqlite row: {e}"))))?;
+            let captured_at = DateTime::parse_from_rfc3339(&captured_s)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
+            out.push(ClipHistEntry {
+                entry_id: entry_id_i.max(0) as u64,
+                captured_at,
+                format_id: format_id_i.clamp(0, i64::from(u32::MAX)) as u32,
+                format_name,
+                size_bytes: size_i.max(0) as u64,
+                text_preview,
+                sha256,
+                payload: Vec::new(),
+                source_app,
+            });
+        }
+        Ok(out)
+    }
+
     pub fn list_entries(&self) -> WinctlResult<Vec<ClipHistEntry>> {
         let mut stmt = self
             .conn
@@ -493,18 +556,13 @@ impl ClipboardArchive {
             )));
         }
 
-        struct ValidatedEntry<'a> {
-            timestamp: &'a str,
-            format_id: u32,
-            format_name: &'a str,
-            size_bytes: usize,
-            text_preview: String,
-            sha256: String,
-            payload: Vec<u8>,
-            source_app: &'a str,
-        }
-
-        let mut validated = Vec::with_capacity(archive.entries.len());
+        // Validate and insert one entry at a time inside a single transaction so invalid entries
+        // roll back atomically without buffering every decoded BLOB simultaneously in memory.
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| WinctlError::Io(std::io::Error::other(format!("sqlite begin tx: {e}"))))?;
+        let mut inserted_ids = Vec::with_capacity(archive.entries.len());
         for item in &archive.entries {
             if item.format_id == 0 {
                 return Err(WinctlError::ParseError(format!(
@@ -553,37 +611,19 @@ impl ClipboardArchive {
             } else {
                 item.text_preview.clone()
             };
-            validated.push(ValidatedEntry {
-                timestamp: item.timestamp.trim(),
-                format_id: item.format_id,
-                format_name: item.format.trim(),
-                size_bytes: payload.len(),
-                text_preview,
-                sha256: actual_sha,
-                payload,
-                source_app: &item.source_app,
-            });
-        }
-
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .map_err(|e| WinctlError::Io(std::io::Error::other(format!("sqlite begin tx: {e}"))))?;
-        let mut inserted_ids = Vec::with_capacity(validated.len());
-        for entry in validated {
             tx.execute(
                 "INSERT INTO clipboard_entries
                  (captured_at, format_id, format_name, size_bytes, text_preview, sha256, payload, source_app)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
-                    entry.timestamp,
-                    i64::from(entry.format_id),
-                    entry.format_name,
-                    entry.size_bytes as i64,
-                    entry.text_preview,
-                    entry.sha256,
-                    entry.payload,
-                    entry.source_app,
+                    item.timestamp.trim(),
+                    i64::from(item.format_id),
+                    item.format.trim(),
+                    payload.len() as i64,
+                    text_preview,
+                    actual_sha,
+                    payload,
+                    item.source_app,
                 ],
             )
             .map_err(|e| WinctlError::Io(std::io::Error::other(format!("sqlite import: {e}"))))?;
@@ -626,7 +666,7 @@ pub fn clip_hist_entry_to_row(id: u64, e: &ClipHistEntry) -> Row {
             CellValue::Text(e.source_app.clone()),
         ],
     )
-    .with_raw_bytes(e.payload.clone())
+    .with_raw_bytes(e.payload[..e.payload.len().min(MAX_ROW_RAW_BYTES_PREVIEW)].to_vec())
     .with_detail_json(json!({
         "entry_id": e.entry_id,
         "captured_at": e.captured_at,
@@ -697,7 +737,7 @@ impl TableProvider for ClipHistTableProvider {
             return apply_query(&self.schema(), &[], req);
         }
         let entries = archive
-            .list_entries()
+            .list_entry_summaries()
             .map_err(|e| TableError::Provider(e.to_string()))?;
         let rows: Vec<Row> = entries
             .iter()
@@ -1465,8 +1505,17 @@ impl ActionCommand for ClipHistControlAction {
                 )
             }
             ParsedClipHistOp::ImportJson { path: path_str } => {
-                let entry_count_before = archive.list_entries().map(|e| e.len()).unwrap_or(0);
-                let raw = fs::read_to_string(Path::new(&path_str))
+                let entry_count_before = archive.list_entry_summaries().map(|e| e.len()).unwrap_or(0);
+                let import_path = Path::new(&path_str);
+                winctl2rust_core::ensure_no_symlink_components(import_path, "path").map_err(McpToolError::from)?;
+                let meta = fs::symlink_metadata(import_path)
+                    .map_err(|e| McpToolError::ExecutionFailed(format!("failed to stat '{path_str}': {e}")))?;
+                if !meta.file_type().is_file() || meta.len() > MAX_CLIP_IMPORT_JSON_BYTES {
+                    return Err(McpToolError::InvalidParams(format!(
+                        "import JSON '{path_str}' must be a regular file <= {MAX_CLIP_IMPORT_JSON_BYTES} bytes"
+                    )));
+                }
+                let raw = fs::read_to_string(import_path)
                     .map_err(|e| McpToolError::ExecutionFailed(format!("failed to read '{path_str}': {e}")))?;
                 let parsed: ClipboardJsonArchive = serde_json::from_str(&raw)
                     .map_err(|e| McpToolError::from(WinctlError::ParseError(format!("invalid clipboard JSON: {e}"))))?;
