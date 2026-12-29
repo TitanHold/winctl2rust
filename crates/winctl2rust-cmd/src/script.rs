@@ -833,6 +833,20 @@ enum IniLine {
     Entry(String, String),
 }
 
+const MAX_INI_FILE_BYTES: usize = 1024 * 1024;
+
+fn read_bounded_bytes(path: &Path, max_bytes: usize) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+
+    let file = fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Ok(None);
+    }
+    Ok(Some(buf))
+}
+
 pub fn apply_ini_operation(
     op: IniOp,
     file: &Path,
@@ -840,10 +854,26 @@ pub fn apply_ini_operation(
     key: Option<&str>,
     value: Option<&str>,
 ) -> WinctlResult<()> {
-    let existing = if file.exists() {
-        fs::read_to_string(file)?
-    } else {
-        String::new()
+    winctl2rust_core::ensure_no_symlink_components(file, "inifile.file")?;
+    let existing = match fs::symlink_metadata(file) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                return Err(WinctlError::InvalidInput(format!(
+                    "inifile target is not a regular file: {}",
+                    file.display()
+                )));
+            }
+            let bytes = read_bounded_bytes(file, MAX_INI_FILE_BYTES)?.ok_or_else(|| {
+                WinctlError::InvalidInput(format!(
+                    "inifile target exceeds {MAX_INI_FILE_BYTES} byte limit: {}",
+                    file.display()
+                ))
+            })?;
+            String::from_utf8(bytes)
+                .map_err(|e| WinctlError::InvalidInput(format!("inifile target is not valid UTF-8: {e}")))?
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(WinctlError::Io(err)),
     };
 
     let mut preamble: Vec<String> = Vec::new();
@@ -1311,8 +1341,8 @@ fn build_script_before_snapshot(
                     if !capture_file_contents || winctl2rust_core::ensure_no_symlink_components(file, "file").is_err() {
                         (None, true)
                     } else {
-                        match fs::read(file) {
-                            Ok(bytes) if bytes.len() <= MAX_SCRIPT_SNAPSHOT_BYTES => match String::from_utf8(bytes) {
+                        match read_bounded_bytes(file, MAX_SCRIPT_SNAPSHOT_BYTES) {
+                            Ok(Some(bytes)) => match String::from_utf8(bytes) {
                                 Ok(s) => (Some(s), false),
                                 Err(_) => (None, true),
                             },
@@ -1346,10 +1376,8 @@ fn build_script_before_snapshot(
                     {
                         (None, true)
                     } else {
-                        match fs::read(&lnk_path) {
-                            Ok(bytes) if bytes.len() <= MAX_SCRIPT_SNAPSHOT_BYTES => {
-                                (Some(encode_hex_lower(&bytes)), false)
-                            }
+                        match read_bounded_bytes(&lnk_path, MAX_SCRIPT_SNAPSHOT_BYTES) {
+                            Ok(Some(bytes)) => (Some(encode_hex_lower(&bytes)), false),
                             _ => (None, true),
                         }
                     }

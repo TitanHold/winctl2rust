@@ -709,9 +709,7 @@ pub fn run_cli_with_bundle(cli: &Cli, bundle: &ToolBundle) -> Result<()> {
 fn handle_cmd_script(cli: &Cli, bundle: &ToolBundle, args: &ScriptArgs) -> Result<()> {
     let script_opt = match (&args.script, &args.script_file) {
         (Some(s), _) => Some(s.clone()),
-        (None, Some(path)) => {
-            Some(fs::read_to_string(path).with_context(|| format!("failed reading script file {}", path.display()))?)
-        }
+        (None, Some(path)) => Some(read_bounded_string(path, MAX_CLI_INPUT_BYTES, "script file")?),
         (None, None) => None,
     };
 
@@ -748,12 +746,10 @@ fn handle_cmd_run(cli: &Cli, bundle: &ToolBundle, args: &RunArgs) -> Result<()> 
     }
 
     let payload = if let Some(ini_path) = &args.ini {
-        let ini = fs::read_to_string(ini_path)
-            .with_context(|| format!("failed reading launch profile INI file {}", ini_path.display()))?;
+        let ini = read_bounded_string(ini_path, MAX_CLI_INPUT_BYTES, "launch profile INI file")?;
         json!({ "ini": ini })
     } else if let Some(profile_path) = &args.profile {
-        let text = fs::read_to_string(profile_path)
-            .with_context(|| format!("failed reading LaunchProfile JSON {}", profile_path.display()))?;
+        let text = read_bounded_string(profile_path, MAX_CLI_INPUT_BYTES, "LaunchProfile JSON")?;
         let val: Value = serde_json::from_str(&text)
             .with_context(|| format!("invalid LaunchProfile JSON in {}", profile_path.display()))?;
         if val.get("profile").is_some() {
@@ -1006,16 +1002,14 @@ fn handle_audio_wheel(cli: &Cli, bundle: &ToolBundle, args: &AudioWheelArgs) -> 
         .to_ascii_lowercase();
     let rules: Option<Vec<WheelRule>> = match &args.rules_file {
         Some(path) => {
-            let text =
-                fs::read_to_string(path).with_context(|| format!("failed reading wheel rules {}", path.display()))?;
+            let text = read_bounded_string(path, MAX_CLI_INPUT_BYTES, "wheel rules")?;
             Some(serde_json::from_str(&text).with_context(|| format!("invalid rules JSON in {}", path.display()))?)
         }
         None => None,
     };
     let events: Vec<PointerWheelEvent> = match &args.events_file {
         Some(path) => {
-            let text =
-                fs::read_to_string(path).with_context(|| format!("failed reading wheel events {}", path.display()))?;
+            let text = read_bounded_string(path, MAX_CLI_INPUT_BYTES, "wheel events")?;
             serde_json::from_str(&text).with_context(|| format!("invalid events JSON in {}", path.display()))?
         }
         None => Vec::new(),
@@ -1113,7 +1107,7 @@ fn handle_display_edid(cli: &Cli, bundle: &ToolBundle, args: &DisplayEdidArgs) -
         .table_query()?
         .to_table_query(&winctl2rust_display::edid::edid_table_schema())?;
     if let Some(ref path) = args.file {
-        let raw = fs::read(path).with_context(|| format!("failed reading EDID input {}", path.display()))?;
+        let raw = read_bounded_bytes(path, MAX_CLI_INPUT_BYTES, "EDID input")?;
         let edid_bytes = parse_edid_input(&raw).map_err(|e| anyhow!(e))?;
         let label = path.display().to_string();
         let data = edid_table_from_bytes(&label, &edid_bytes, &query).map_err(|e| anyhow!(e))?;
@@ -1250,7 +1244,7 @@ fn handle_desktop_hotkeys(cli: &Cli, bundle: &ToolBundle, args: &DesktopHotkeysA
 
 fn handle_desktop_fonts(cli: &Cli, bundle: &ToolBundle, args: &DesktopFontsArgs) -> Result<()> {
     if let Some(ref font_path) = args.file {
-        let bytes = fs::read(font_path).with_context(|| format!("failed reading font file {}", font_path.display()))?;
+        let bytes = read_bounded_bytes(font_path, MAX_CLI_FONT_BYTES, "font file")?;
         let faces = parse_font_bytes(&bytes).map_err(|e| anyhow!(e))?;
         let source_path = font_path.display().to_string();
         let rows: Vec<_> = faces
@@ -1720,14 +1714,30 @@ fn resolve_export_format(cli_fmt: CliOutputFormat, path: &Path) -> ExportFormat 
     ExportFormat::Json
 }
 
-fn write_bytes_with_parents(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
+const MAX_CLI_INPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CLI_FONT_BYTES: usize = 64 * 1024 * 1024;
+
+fn read_bounded_bytes(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    let file = fs::File::open(path).with_context(|| format!("failed reading {label} {}", path.display()))?;
+    let mut buf = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .with_context(|| format!("failed reading {label} {}", path.display()))?;
+    if buf.len() > max_bytes {
+        bail!("{label} exceeds {max_bytes} byte limit: {}", path.display());
     }
-    fs::write(path, bytes)?;
-    Ok(())
+    Ok(buf)
+}
+
+fn read_bounded_string(path: &Path, max_bytes: usize, label: &str) -> Result<String> {
+    let bytes = read_bounded_bytes(path, max_bytes, label)?;
+    String::from_utf8(bytes).with_context(|| format!("{label} is not valid UTF-8: {}", path.display()))
+}
+
+fn write_bytes_with_parents(path: &Path, bytes: &[u8]) -> Result<()> {
+    winctl2rust_core::write_bytes_atomic_no_symlink(path, bytes, "output").map_err(|e| anyhow!(e))
 }
 
 fn write_custody_for_bytes(

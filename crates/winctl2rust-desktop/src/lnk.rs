@@ -147,8 +147,21 @@ pub fn format_hotkey_flags(vk: u8, hotkeyf: u8) -> String {
     if mods == "None" { key } else { format!("{mods}+{key}") }
 }
 
+const MAX_LNK_FILE_BYTES: usize = 4 * 1024 * 1024;
+
 pub fn parse_lnk_file(path: &Path) -> WinctlResult<ShellLinkInfo> {
-    let bytes = std::fs::read(path)?;
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take((MAX_LNK_FILE_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_LNK_FILE_BYTES {
+        return Err(WinctlError::InvalidInput(format!(
+            "shortcut file exceeds {MAX_LNK_FILE_BYTES} byte limit: {}",
+            path.display()
+        )));
+    }
     let file_hint = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())

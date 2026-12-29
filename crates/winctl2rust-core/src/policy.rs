@@ -141,10 +141,6 @@ pub fn ensure_no_symlink_components(path: &Path, field_name: &str) -> WinctlResu
             Component::Normal(_) => match std::fs::symlink_metadata(&prefix) {
                 Ok(meta) => {
                     if meta.file_type().is_symlink() || is_windows_reparse_point(&meta) {
-                        #[cfg(target_os = "macos")]
-                        if matches!(prefix.as_os_str().to_str(), Some("/var" | "/tmp" | "/etc")) {
-                            continue;
-                        }
                         return Err(WinctlError::PolicyDenied(format!(
                             "refusing symlink or reparse point in {field_name}: {}",
                             prefix.display()

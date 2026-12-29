@@ -1,26 +1,9 @@
 version: 2
 updates:
-  - package-ecosystem: "cargo"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 5
-    groups:
-      rustcrypto:
-        patterns:
-          - "sha1"
-          - "sha2"
-          - "md-5"
-          - "hmac"
-          - "pbkdf2"
-          - "aes"
-          - "aes-gcm"
-          - "cbc"
-          - "digest"
-      cargo-minor-and-patch:
-        update-types:
-          - "minor"
-          - "patch"
+  # Cargo ecosystem updates are intentionally omitted because sibling path
+  # dependencies (../guap-kit/crates/*) are unreachable to Dependabot
+  # (`path_dependencies_not_reachable`). Advisory/license checks run weekly via
+  # `cargo-deny` in .github/workflows/ci.yml.
 
   - package-ecosystem: "github-actions"
     directory: "/"
