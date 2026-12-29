@@ -432,6 +432,7 @@ impl ActionCommand for WebcamCaptureAction {
                 }
             }));
         }
+        winctl2rust_core::ensure_no_symlink_components(path, "output_path").map_err(McpToolError::from)?;
         let removed = match fs::remove_file(path) {
             Ok(()) => true,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,

@@ -426,8 +426,8 @@ impl ActionCommand for MonitorsApplyAction {
                     .get("prior_content")
                     .and_then(Value::as_str)
                     .ok_or_else(|| McpToolError::InvalidParams("prior_file missing 'prior_content'".to_string()))?;
-                fs::write(Path::new(&path), content)
-                    .map_err(|e| McpToolError::ExecutionFailed(format!("failed restoring '{path}': {e}")))?;
+                winctl2rust_core::write_bytes_atomic_no_symlink(Path::new(&path), content.as_bytes(), "path")
+                    .map_err(McpToolError::from)?;
                 return Ok(json!({
                     "dry_run": false,
                     "applied": true,
@@ -438,6 +438,7 @@ impl ActionCommand for MonitorsApplyAction {
                     "restored": { "operation": "restore_saved_config", "path": path },
                 }));
             }
+            winctl2rust_core::ensure_no_symlink_components(Path::new(&path), "path").map_err(McpToolError::from)?;
             let removed = match fs::remove_file(Path::new(&path)) {
                 Ok(()) => true,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
@@ -658,8 +659,8 @@ impl ActionCommand for MonitorsApplyAction {
                 }
             };
             if let Some(p) = path {
-                fs::write(Path::new(p), &serialized)
-                    .map_err(|e| McpToolError::ExecutionFailed(format!("failed to write '{p}': {e}")))?;
+                winctl2rust_core::write_bytes_atomic_no_symlink(Path::new(p), serialized.as_bytes(), "path")
+                    .map_err(McpToolError::from)?;
             }
             return record_and_attach_rollback_snapshot(
                 &self.rollback_store,
@@ -722,7 +723,16 @@ impl ActionCommand for MonitorsApplyAction {
 const MAX_SAVE_CONFIG_SNAPSHOT_BYTES: usize = 65_536;
 
 fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> Result<String, String> {
+    winctl2rust_core::ensure_no_symlink_components(path, "path").map_err(|e| e.to_string())?;
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!("refusing non-regular file '{}'", path.display()));
+    }
     let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let opened_meta = file.metadata().map_err(|e| e.to_string())?;
+    if opened_meta.file_type().is_symlink() || !opened_meta.file_type().is_file() {
+        return Err(format!("refusing non-regular file '{}'", path.display()));
+    }
     let mut buf = Vec::new();
     file.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut buf)
@@ -783,4 +793,55 @@ fn capture_save_config_prior_file(path: Option<&str>, capture_file_contents: boo
         })),
         restorable,
     )
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    use crate::backend::MockDisplayBackend;
+
+    #[test]
+    fn save_and_load_config_reject_traversal_and_directory_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(MockDisplayBackend::with_sample_data());
+        let cmd = MonitorsApplyAction::new(backend);
+
+        let err = cmd
+            .execute(
+                &json!({
+                    "operation": "save_config",
+                    "path": dir.path().join("..").join("escape.ini").to_string_lossy(),
+                    "confirm_destructive": true,
+                }),
+                false,
+            )
+            .unwrap_err();
+        assert!(matches!(err, McpToolError::InvalidParams(_)), "unexpected err: {err:?}");
+
+        let sub = dir.path().join("subdir");
+        fs::create_dir(&sub).unwrap();
+        assert!(read_bounded_utf8_file(&sub, 1024).is_err());
+
+        #[cfg(unix)]
+        {
+            let real = dir.path().join("real.ini");
+            fs::write(&real, b"orig").unwrap();
+            let link = dir.path().join("link.ini");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+
+            let err = cmd
+                .execute(
+                    &json!({
+                        "operation": "save_config",
+                        "path": link.to_string_lossy(),
+                        "confirm_destructive": true,
+                    }),
+                    false,
+                )
+                .unwrap_err();
+            assert!(matches!(err, McpToolError::PolicyDenied(_)), "unexpected err: {err:?}");
+            assert_eq!(fs::read(&real).unwrap(), b"orig");
+            assert!(read_bounded_utf8_file(&link, 1024).is_err());
+        }
+    }
 }

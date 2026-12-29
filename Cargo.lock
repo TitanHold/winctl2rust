@@ -4048,7 +4048,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
- "dirs",
  "guap-export",
  "guap-mcp",
  "guap-table",
@@ -4130,7 +4129,6 @@ dependencies = [
  "winctl2rust-core",
  "winctl2rust-desktop",
  "winctl2rust-display",
- "winctl2rust-report",
 ]
 
 [[package]]

@@ -27,6 +27,7 @@ The workspace targets a 10-crate modular architecture (staged across M3.1–M3.4
    cargo check --workspace --all-targets
    cargo clippy --workspace --all-targets -- -D warnings
    cargo test --workspace
+   cargo deny --locked check advisories bans licenses sources
    ```
 5. Open a Pull Request with clear commit messages and test coverage.
 
