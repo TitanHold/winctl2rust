@@ -24,7 +24,6 @@ path = "src/main.rs"
 
 [dependencies]
 winctl2rust-core.workspace = true
-winctl2rust-report.workspace = true
 winctl2rust-cmd.workspace = true
 winctl2rust-audio.workspace = true
 winctl2rust-display.workspace = true

@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1109,6 +1110,7 @@ impl ActionCommand for ClipHistControlAction {
                         }
                     }));
                 }
+                winctl2rust_core::ensure_no_symlink_components(Path::new(&path), "path").map_err(McpToolError::from)?;
                 let removed = match fs::remove_file(Path::new(&path)) {
                     Ok(()) => true,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
@@ -1473,13 +1475,15 @@ impl ActionCommand for ClipHistControlAction {
                 )
             }
             ParsedClipHistOp::ExportJson { path: path_str } => {
-                let existed_before = Path::new(&path_str).exists();
-                let prior_len = fs::metadata(Path::new(&path_str)).ok().map(|m| m.len());
+                let out_path = Path::new(&path_str);
+                winctl2rust_core::ensure_no_symlink_components(out_path, "path").map_err(McpToolError::from)?;
+                let existed_before = fs::symlink_metadata(out_path).is_ok();
+                let prior_len = fs::symlink_metadata(out_path).ok().map(|m| m.len());
                 let json_archive = archive.export_json().map_err(McpToolError::from)?;
                 let body = serde_json::to_string_pretty(&json_archive)
                     .map_err(|e| McpToolError::ExecutionFailed(e.to_string()))?;
-                fs::write(Path::new(&path_str), body)
-                    .map_err(|e| McpToolError::ExecutionFailed(format!("failed to write '{path_str}': {e}")))?;
+                winctl2rust_core::write_bytes_atomic_no_symlink(out_path, body.as_bytes(), "path")
+                    .map_err(McpToolError::from)?;
                 let snapshot = RollbackSnapshot::new(
                     self.command_id(),
                     path_str.clone(),
@@ -1515,8 +1519,31 @@ impl ActionCommand for ClipHistControlAction {
                         "import JSON '{path_str}' must be a regular file <= {MAX_CLIP_IMPORT_JSON_BYTES} bytes"
                     )));
                 }
-                let raw = fs::read_to_string(import_path)
+                let file = fs::File::open(import_path)
+                    .map_err(|e| McpToolError::ExecutionFailed(format!("failed to open '{path_str}': {e}")))?;
+                let opened_meta = file
+                    .metadata()
+                    .map_err(|e| McpToolError::ExecutionFailed(format!("failed to stat '{path_str}': {e}")))?;
+                if opened_meta.file_type().is_symlink()
+                    || !opened_meta.file_type().is_file()
+                    || opened_meta.len() > MAX_CLIP_IMPORT_JSON_BYTES
+                {
+                    return Err(McpToolError::InvalidParams(format!(
+                        "import JSON '{path_str}' must be a regular file <= {MAX_CLIP_IMPORT_JSON_BYTES} bytes"
+                    )));
+                }
+                let mut raw_bytes = Vec::new();
+                file.take(MAX_CLIP_IMPORT_JSON_BYTES.saturating_add(1))
+                    .read_to_end(&mut raw_bytes)
                     .map_err(|e| McpToolError::ExecutionFailed(format!("failed to read '{path_str}': {e}")))?;
+                if (raw_bytes.len() as u64) > MAX_CLIP_IMPORT_JSON_BYTES {
+                    return Err(McpToolError::InvalidParams(format!(
+                        "import JSON '{path_str}' exceeds {MAX_CLIP_IMPORT_JSON_BYTES} byte limit"
+                    )));
+                }
+                let raw = String::from_utf8(raw_bytes).map_err(|e| {
+                    McpToolError::InvalidParams(format!("import JSON '{path_str}' is not valid UTF-8: {e}"))
+                })?;
                 let parsed: ClipboardJsonArchive = serde_json::from_str(&raw)
                     .map_err(|e| McpToolError::from(WinctlError::ParseError(format!("invalid clipboard JSON: {e}"))))?;
                 let inserted_ids = archive.import_json_returning_ids(&parsed).map_err(McpToolError::from)?;
@@ -1596,4 +1623,53 @@ fn deleted_entry_to_json(e: &ClipHistEntry) -> Value {
         "payload_hex": payload_hex,
         "payload_truncated": payload_hex.is_none(),
     })
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn clip_hist_export_rejects_oversized_import_and_symlink_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("clip.db");
+        let backend = Arc::new(crate::backend::MockDesktopBackend::with_sample_data());
+        let cmd = ClipHistControlAction::with_archive_path(backend, db_path);
+
+        let big = dir.path().join("big.json");
+        let f = fs::File::create(&big).unwrap();
+        f.set_len(MAX_CLIP_IMPORT_JSON_BYTES + 1).unwrap();
+        drop(f);
+        let err = cmd
+            .execute(
+                &json!({
+                    "operation": "import_json",
+                    "path": big.to_string_lossy(),
+                    "confirm_destructive": true,
+                }),
+                false,
+            )
+            .unwrap_err();
+        assert!(matches!(err, McpToolError::InvalidParams(_)), "unexpected err: {err:?}");
+
+        #[cfg(unix)]
+        {
+            let real = dir.path().join("real.json");
+            fs::write(&real, b"keep").unwrap();
+            let link = dir.path().join("link.json");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let err = cmd
+                .execute(
+                    &json!({
+                        "operation": "export_json",
+                        "path": link.to_string_lossy(),
+                        "confirm_destructive": true,
+                    }),
+                    false,
+                )
+                .unwrap_err();
+            assert!(matches!(err, McpToolError::PolicyDenied(_)), "unexpected err: {err:?}");
+            assert_eq!(fs::read(&real).unwrap(), b"keep");
+        }
+    }
 }
