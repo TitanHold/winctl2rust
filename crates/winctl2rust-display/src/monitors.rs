@@ -737,7 +737,22 @@ fn capture_save_config_prior_file(path: Option<&str>, capture_file_contents: boo
     let Some(p) = path else {
         return (None, true);
     };
-    let existed = Path::new(p).exists();
+    let target = Path::new(p);
+    let existed = match fs::symlink_metadata(target) {
+        Ok(_) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => {
+            return (
+                Some(json!({
+                    "path": p,
+                    "existed_before": true,
+                    "prior_content": Value::Null,
+                    "prior_truncated": true,
+                })),
+                false,
+            );
+        }
+    };
     if !existed {
         return (
             Some(json!({
@@ -749,14 +764,15 @@ fn capture_save_config_prior_file(path: Option<&str>, capture_file_contents: boo
             true,
         );
     }
-    let (prior_content, prior_truncated) = if !capture_file_contents {
-        (None, true)
-    } else {
-        match read_bounded_utf8_file(Path::new(p), MAX_SAVE_CONFIG_SNAPSHOT_BYTES) {
-            Ok(s) => (Some(s), false),
-            Err(_) => (None, true),
-        }
-    };
+    let (prior_content, prior_truncated) =
+        if !capture_file_contents || winctl2rust_core::ensure_no_symlink_components(target, "path").is_err() {
+            (None, true)
+        } else {
+            match read_bounded_utf8_file(target, MAX_SAVE_CONFIG_SNAPSHOT_BYTES) {
+                Ok(s) => (Some(s), false),
+                Err(_) => (None, true),
+            }
+        };
     let restorable = prior_content.is_some();
     (
         Some(json!({

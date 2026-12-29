@@ -23,7 +23,7 @@ The workspace targets a 10-crate modular architecture (staged across M3.1–M3.4
 3. Create a feature branch (`git checkout -b feature/my-enhancement`).
 4. Run formatting, checks, linter, and tests:
    ```bash
-   cargo fmt --all -- --check
+   cargo fmt --check
    cargo check --workspace --all-targets
    cargo clippy --workspace --all-targets -- -D warnings
    cargo test --workspace

@@ -127,7 +127,7 @@ static SUITE_CATALOG: &[SuiteToolInfo] = &[
         tool_id: "audio_wheel",
         display_name: "Wheel Volume Rules",
         category: ToolCategory::Audio,
-        summary: "Rule-based mouse wheel / modifier volume control via WM_INPUT/WH_MOUSE_LL",
+        summary: "Rule-based mouse wheel / modifier volume control via WM_INPUT",
         risk_level: ActionRiskLevel::Mutating,
         requires_elevation: false,
         supports_dry_run: true,

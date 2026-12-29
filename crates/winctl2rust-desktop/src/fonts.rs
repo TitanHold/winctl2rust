@@ -33,8 +33,21 @@ pub fn font_entries_from_bytes(bytes: &[u8], source_path: &str) -> WinctlResult<
     Ok(out)
 }
 
+const MAX_FONT_FILE_BYTES: usize = 64 * 1024 * 1024;
+
 pub fn font_entries_from_file(path: &Path) -> WinctlResult<Vec<InstalledFontEntry>> {
-    let bytes = std::fs::read(path)?;
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take((MAX_FONT_FILE_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_FONT_FILE_BYTES {
+        return Err(winctl2rust_core::WinctlError::InvalidInput(format!(
+            "font file exceeds {MAX_FONT_FILE_BYTES} byte limit: {}",
+            path.display()
+        )));
+    }
     font_entries_from_bytes(&bytes, &path.display().to_string())
 }
 

@@ -81,7 +81,7 @@
         "windows"
       ],
       "requires_elevation_live": false,
-      "unavailable_reason_offline": "Inspects live desktop WM_INPUT mouse-wheel volume hook rules."
+      "unavailable_reason_offline": "Inspects live desktop WM_INPUT mouse-wheel volume rules."
     },
     {
       "id": "cmd_atnow_tasks",

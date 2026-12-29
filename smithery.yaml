@@ -54,7 +54,7 @@ tools:
   - name: audio_wheel_rules
     description: "Read-only table view inspecting mouse wheel and modifier volume rules."
   - name: audio_wheel
-    description: "Validate, evaluate, or apply mouse wheel/modifier volume rules via in-process WM_INPUT/WH_MOUSE_LL (mutating, policy-gated)."
+    description: "Validate, evaluate, or apply mouse wheel/modifier volume rules via in-process WM_INPUT (mutating, policy-gated)."
 
   # -display (4 tools / 6 endpoints)
   - name: display_monitors

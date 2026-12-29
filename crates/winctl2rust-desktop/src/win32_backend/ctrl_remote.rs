@@ -518,6 +518,9 @@ pub(super) fn export_sys_controls_impl() -> WinctlResult<Vec<CtrlExportItem>> {
                 let wow64 = is_target_wow64_32bit(hproc);
 
                 let mut stack = Vec::new();
+                let mut visited_hitems = HashSet::new();
+                let mut visits = 0usize;
+                const MAX_TREE_VISITS: usize = 2000;
                 if let Some(root) = send_msg_timeout(hwnd, TVM_GETNEXTITEM, WPARAM(TVGN_ROOT as usize), LPARAM(0))
                     && root != 0
                 {
@@ -525,9 +528,13 @@ pub(super) fn export_sys_controls_impl() -> WinctlResult<Vec<CtrlExportItem>> {
                 }
                 let mut row_idx = 0u32;
                 while let Some(hitem) = stack.pop() {
-                    if (row_idx as usize) >= MAX_CTRL_EXPORT_ITEMS_PER_CONTROL {
+                    if (row_idx as usize) >= MAX_CTRL_EXPORT_ITEMS_PER_CONTROL || visits >= MAX_TREE_VISITS {
                         break;
                     }
+                    if !visited_hitems.insert(hitem) {
+                        continue;
+                    }
+                    visits += 1;
                     if let Ok(Some(text)) = read_remote_treeview_text(hproc, hwnd, hitem, wow64)
                         && !text.is_empty()
                     {
@@ -545,12 +552,14 @@ pub(super) fn export_sys_controls_impl() -> WinctlResult<Vec<CtrlExportItem>> {
                     if let Some(next_sib) =
                         send_msg_timeout(hwnd, TVM_GETNEXTITEM, WPARAM(TVGN_NEXT as usize), LPARAM(hitem))
                         && next_sib != 0
+                        && !visited_hitems.contains(&(next_sib as isize))
                     {
                         stack.push(next_sib as isize);
                     }
                     if let Some(first_child) =
                         send_msg_timeout(hwnd, TVM_GETNEXTITEM, WPARAM(TVGN_CHILD as usize), LPARAM(hitem))
                         && first_child != 0
+                        && !visited_hitems.contains(&(first_child as isize))
                     {
                         stack.push(first_child as isize);
                     }
