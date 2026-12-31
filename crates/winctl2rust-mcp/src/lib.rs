@@ -479,6 +479,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "RollbackStore::with_dir uses rusqlite C FFI; verified natively")]
     fn all_16_mutating_actions_capture_and_persist_rollback_snapshots() {
         let rb_dir = tempdir().unwrap();
         let store = Arc::new(RollbackStore::with_dir(rb_dir.path()).unwrap());
@@ -603,6 +604,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "RollbackStore::with_dir uses rusqlite C FFI; verified natively")]
     fn registry_wires_rollback_store_and_blocks_cmd_script_protected_roots() {
         let rb_dir = tempdir().unwrap();
         let store = Arc::new(RollbackStore::with_dir(rb_dir.path()).unwrap());
