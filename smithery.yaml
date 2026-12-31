@@ -2,7 +2,7 @@
 # https://smithery.ai
 name: winctl2rust-mcp
 version: "0.1.0"
-description: "100% pure-Rust non-hooking Windows control, CoreAudio, DDC/CI & EDID display, desktop automation, CLI, dual GUI, and policy-gated stdio MCP server"
+description: "100% pure-Rust non-hooking Windows control, CoreAudio, DDC/CI & EDID display, desktop automation, CLI, Iced 0.14 GUI, and policy-gated stdio MCP server"
 repository: "https://github.com/TitanHold/winctl2rust"
 license: "Apache-2.0"
 

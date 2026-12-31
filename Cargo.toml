@@ -9,7 +9,6 @@ members = [
     "crates/winctl2rust-desktop",
     "crates/winctl2rust-mcp",
     "crates/winctl2rust-cli",
-    "crates/winctl2rust-win32",
     "crates/winctl2rust-iced",
 ]
 
@@ -35,7 +34,6 @@ cast_possible_truncation = "warn"
 [workspace.dependencies]
 guap-table = { path = "../guap-kit/crates/guap-table" }
 guap-export = { path = "../guap-kit/crates/guap-export" }
-guap-gui-win32 = { path = "../guap-kit/crates/guap-gui-win32" }
 guap-gui-iced = { path = "../guap-kit/crates/guap-gui-iced" }
 guap-mcp = { path = "../guap-kit/crates/guap-mcp" }
 

@@ -7,6 +7,9 @@ and releases follow **GUAP Policy G10** (`YYYY.MM.DD-<h4>` Git tags; Cargo SemVe
 
 ## [Unreleased]
 
+### Removed
+- **Win32 Desktop UI Retirement (`winctl2rust-win32`, `guap-gui-win32`)**: Removed `crates/winctl2rust-win32` and the `guap-gui-win32` dependency, consolidating desktop launching (`winctl2rust gui`, keeping `--iced` as a compatibility flag), packaging manifests, and CI/release workflows onto `winctl2rust-iced` (`iced 0.14` with `tiny-skia` software rendering, `#![forbid(unsafe_code)]`). Non-GUI Win32 backends in `winctl2rust-{audio,cmd,desktop,display}` remain intact.
+
 ### Added & Changed
 - **MSRV Alignment (`1.92`)**: Aligned declared `rust-version` and current docs from `1.89` to `1.92` to match resolved `rfd 0.18.0` (`rust-version = "1.92"`).
 - **Schema Parity, `guap/rollback` & Mid-Flight Recovery**:

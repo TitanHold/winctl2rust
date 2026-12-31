@@ -21,7 +21,6 @@ body:
       options:
         - CLI (winctl2rust)
         - MCP Server (winctl2rust-mcp)
-        - Win32 GUI (winctl2rust-win32)
         - Iced GUI (winctl2rust-iced)
         - Offline Parser / Library
     validations:

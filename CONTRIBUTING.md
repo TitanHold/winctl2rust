@@ -4,7 +4,7 @@ Thank you for your interest in contributing to `winctl2rust`!
 
 ## Code Architecture
 
-The workspace targets a 10-crate modular architecture (staged across M3.1–M3.4):
+The workspace targets a 9-crate modular architecture (staged across M3.1–M3.4):
 - `crates/winctl2rust-core` (M3.1): Core types, `WinctlError`, `ExecutionOptions`, R4 compliance validators, privilege probe traits, 22-tool catalog, and stderr logging (`#![forbid(unsafe_code)]`).
 - `crates/winctl2rust-report` (M3.1): Multi-format tabular exports (CSV, TSV, JSON, JSONL, HTML, Markdown), SHA-256/SHA-512 Merkle chain-of-custody manifests via `guap-export`, and JSONL action audit logging (`#![forbid(unsafe_code)]`).
 - `crates/winctl2rust-cmd` (M3.1): Non-hooking command execution (`cmd script`, `cmd run`, `cmd from-proc`, `cmd atnow`) with `unsafe` Win32/COM calls isolated behind `CmdBackend` in `#[cfg(windows)] mod win32_backend;`.
@@ -13,8 +13,7 @@ The workspace targets a 10-crate modular architecture (staged across M3.1–M3.4
 - `crates/winctl2rust-desktop` (M3.3): Window, clipboard, hotkey, keyboard, OpenType font, and Media Foundation webcam tools.
 - `crates/winctl2rust-mcp` (M3.4): Policy-gated JSON-RPC 2.0 `stdio` server built on `guap-mcp`.
 - `crates/winctl2rust-cli` (M3.4): Unified `clap` CLI binary (`winctl2rust`).
-- `crates/winctl2rust-win32` (M3.4): Native Win32 GUI binary (`winctl2rust-win32`) built on `guap-gui-win32` / `winsafe`.
-- `crates/winctl2rust-iced` (M3.4): Cross-platform Iced 0.14 GUI binary (`winctl2rust-iced`) built on `guap-gui-iced`.
+- `crates/winctl2rust-iced` (M3.4): Cross-platform Iced 0.14 (`tiny-skia`) GUI binary (`winctl2rust-iced`) built on `guap-gui-iced`.
 
 ## Development Workflow
 
