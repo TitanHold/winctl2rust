@@ -232,7 +232,7 @@ impl Drop for OwnedPropVariant {
     fn drop(&mut self) {
         // SAFETY: `self.0` was populated by `IPropertyStore::GetValue` and is cleared once on drop.
         unsafe {
-            let _ = PropVariantClear(&mut self.0);
+            let _ = PropVariantClear(&raw mut self.0);
         }
     }
 }
@@ -291,7 +291,7 @@ impl Drop for RawInputGuard {
             };
             // SAFETY: Unregisters mouse raw-input sink registered on this thread with matching `cbSize`.
             unsafe {
-                let _ = RegisterRawInputDevices(&[dev], size_of::<RAWINPUTDEVICE>() as u32);
+                let _ = RegisterRawInputDevices(&[dev], u32::try_from(size_of::<RAWINPUTDEVICE>()).unwrap_or(u32::MAX));
             }
         }
     }
@@ -352,12 +352,13 @@ fn device_friendly_name(device: &IMMDevice) -> String {
     };
     let owned = OwnedPropVariant(pv);
     // SAFETY: Inspects `vt` tag first and only reads `pwszVal` when `vt == VT_LPWSTR` and non-null while `owned` is alive.
-    unsafe {
-        if owned.0.Anonymous.Anonymous.vt == VT_LPWSTR {
-            let pw = owned.0.Anonymous.Anonymous.Anonymous.pwszVal;
-            if !pw.is_null() {
-                return pw.to_string().unwrap_or_default();
-            }
+    let anon = unsafe { &owned.0.Anonymous.Anonymous };
+    if anon.vt == VT_LPWSTR {
+        // SAFETY: `vt == VT_LPWSTR` proves the `pwszVal` union arm is active.
+        let pw = unsafe { anon.Anonymous.pwszVal };
+        if !pw.is_null() {
+            // SAFETY: `pw` is non-null while `owned` is alive.
+            return unsafe { pw.to_string() }.unwrap_or_default();
         }
     }
     String::new()
@@ -393,9 +394,9 @@ fn process_name_map() -> HashMap<u32, String> {
     let _guard = OwnedHandle(snap);
     // SAFETY: `PROCESSENTRY32W` is a plain-old-data C struct valid when zeroed with `dwSize` set.
     let mut entry: PROCESSENTRY32W = unsafe { zeroed() };
-    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+    entry.dwSize = u32::try_from(size_of::<PROCESSENTRY32W>()).unwrap_or(u32::MAX);
     // SAFETY: `snap` is valid and `entry.dwSize` is initialized.
-    let first_ok = unsafe { Process32FirstW(snap, &mut entry) }.is_ok();
+    let first_ok = unsafe { Process32FirstW(snap, &raw mut entry) }.is_ok();
     if first_ok {
         loop {
             let end = entry
@@ -406,7 +407,7 @@ fn process_name_map() -> HashMap<u32, String> {
             let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
             map.insert(entry.th32ProcessID, name);
             // SAFETY: Advances enumeration on valid `snap` into initialized `entry`.
-            let next_res = unsafe { Process32NextW(snap, &mut entry) };
+            let next_res = unsafe { Process32NextW(snap, &raw mut entry) };
             if next_res.is_err() {
                 break;
             }
@@ -424,11 +425,12 @@ fn resolve_process_name(pid: u32, fallback_map: &HashMap<u32, String>) -> String
     if let Ok(proc_handle) = open_res {
         let _guard = OwnedHandle(proc_handle);
         let mut buf = vec![0u16; MAX_PATH as usize * 2];
-        let mut size = buf.len() as u32;
+        let mut size = u32::try_from(buf.len()).unwrap_or(u32::MAX);
         // SAFETY: `buf` has capacity `size` UTF-16 code units and `proc_handle` is valid.
-        let query_ok =
-            unsafe { QueryFullProcessImageNameW(proc_handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut size) }
-                .is_ok();
+        let query_ok = unsafe {
+            QueryFullProcessImageNameW(proc_handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &raw mut size)
+        }
+        .is_ok();
         if query_ok {
             let full = String::from_utf16_lossy(&buf[..size as usize]);
             if let Some(file) = full.rsplit(['\\', '/']).next()
@@ -496,7 +498,7 @@ fn collect_subunits_for_device(
             let mut muted = false;
             let mut mute_ptr: *mut c_void = null_mut();
             // SAFETY: Requests `IAudioMute` interface pointer into `mute_ptr`.
-            let mute_act_ok = unsafe { cur.Activate(CLSCTX_ALL.0, &IAudioMute::IID, Some(&mut mute_ptr)) }.is_ok();
+            let mute_act_ok = unsafe { cur.Activate(CLSCTX_ALL.0, &IAudioMute::IID, Some(&raw mut mute_ptr)) }.is_ok();
             let has_mute = mute_act_ok && !mute_ptr.is_null();
             if has_mute {
                 // SAFETY: `mute_ptr` is a freshly AddRef'd `IAudioMute` pointer returned by `IPart::Activate`.
@@ -505,7 +507,8 @@ fn collect_subunits_for_device(
                 muted = unsafe { am.GetMute() }.map(|b| b.as_bool()).unwrap_or(false);
             }
             // SAFETY: Requests `IAudioVolumeLevel` interface pointer into `vol_ptr`.
-            let vol_act_ok = unsafe { cur.Activate(CLSCTX_ALL.0, &IAudioVolumeLevel::IID, Some(&mut vol_ptr)) }.is_ok();
+            let vol_act_ok =
+                unsafe { cur.Activate(CLSCTX_ALL.0, &IAudioVolumeLevel::IID, Some(&raw mut vol_ptr)) }.is_ok();
             let has_vol = vol_act_ok && !vol_ptr.is_null();
             let mut db = 0.0f32;
             let mut min_db = -65.25f32;
@@ -523,7 +526,8 @@ fn collect_subunits_for_device(
                     let mut cmax = 0.0f32;
                     let mut cstep = 0.0f32;
                     // SAFETY: Queries dB level range for channel `ch` into stack out-pointers.
-                    let range_ok = unsafe { pcd.GetLevelRange(ch, &mut cmin, &mut cmax, &mut cstep) }.is_ok();
+                    let range_ok =
+                        unsafe { pcd.GetLevelRange(ch, &raw mut cmin, &raw mut cmax, &raw mut cstep) }.is_ok();
                     if range_ok {
                         min_db = cmin;
                         max_db = cmax;
@@ -721,7 +725,7 @@ impl AudioBackend for Win32AudioBackend {
                     vol_db = unsafe { ep_vol.GetMasterVolumeLevel() }.unwrap_or(0.0);
                     let mut step_db = 0.0f32;
                     // SAFETY: Queries volume dB range into stack `f32` out-pointers.
-                    let _ = unsafe { ep_vol.GetVolumeRange(&mut min_db, &mut max_db, &mut step_db) };
+                    let _ = unsafe { ep_vol.GetVolumeRange(&raw mut min_db, &raw mut max_db, &raw mut step_db) };
                     // SAFETY: Queries endpoint channel count.
                     channels = unsafe { ep_vol.GetChannelCount() }.unwrap_or(0);
                     for ch in 0..channels {
@@ -992,8 +996,14 @@ impl AudioBackend for Win32AudioBackend {
                 let dev_channels = unsafe { ep.GetChannelCount() }.unwrap_or(0);
                 for (idx, &scalar) in channels.iter().take(dev_channels as usize).enumerate() {
                     // SAFETY: `idx < dev_channels` and scalar is clamped to `[0.0, 1.0]`.
-                    unsafe { ep.SetChannelVolumeLevelScalar(idx as u32, scalar.clamp(0.0, 1.0), std::ptr::null()) }
-                        .map_err(|e| map_win32_err(e, "SetChannelVolumeLevelScalar"))?;
+                    unsafe {
+                        ep.SetChannelVolumeLevelScalar(
+                            u32::try_from(idx).unwrap_or(u32::MAX),
+                            scalar.clamp(0.0, 1.0),
+                            std::ptr::null(),
+                        )
+                    }
+                    .map_err(|e| map_win32_err(e, "SetChannelVolumeLevelScalar"))?;
                 }
                 // SAFETY: Queries updated master volume dB level.
                 let volume_db = unsafe { ep.GetMasterVolumeLevel() }.unwrap_or(item.volume_db);
@@ -1050,8 +1060,14 @@ impl AudioBackend for Win32AudioBackend {
                     let ch_count = unsafe { cav.GetChannelCount() }.unwrap_or(0);
                     for (idx, &scalar) in channels.iter().take(ch_count as usize).enumerate() {
                         // SAFETY: `idx < ch_count` and scalar is clamped to `[0.0, 1.0]`.
-                        unsafe { cav.SetChannelVolume(idx as u32, scalar.clamp(0.0, 1.0), std::ptr::null()) }
-                            .map_err(|e| map_win32_err(e, "IChannelAudioVolume::SetChannelVolume"))?;
+                        unsafe {
+                            cav.SetChannelVolume(
+                                u32::try_from(idx).unwrap_or(u32::MAX),
+                                scalar.clamp(0.0, 1.0),
+                                std::ptr::null(),
+                            )
+                        }
+                        .map_err(|e| map_win32_err(e, "IChannelAudioVolume::SetChannelVolume"))?;
                     }
                     return Ok(AudioStateSnapshot {
                         item_id: item.item_id,
@@ -1084,7 +1100,7 @@ impl AudioBackend for Win32AudioBackend {
                 })?;
                 let mut ptr: *mut c_void = null_mut();
                 // SAFETY: Activates `IAudioVolumeLevel` on valid `IPart` into `ptr`.
-                unsafe { part.Activate(CLSCTX_ALL.0, &IAudioVolumeLevel::IID, Some(&mut ptr)) }
+                unsafe { part.Activate(CLSCTX_ALL.0, &IAudioVolumeLevel::IID, Some(&raw mut ptr)) }
                     .map_err(|e| map_win32_err(e, "IPart::Activate(IAudioVolumeLevel)"))?;
                 if ptr.is_null() {
                     return Err(WinctlError::HardwareUnavailable(
@@ -1099,7 +1115,7 @@ impl AudioBackend for Win32AudioBackend {
                 for (idx, &scalar) in channels.iter().take(ch_count as usize).enumerate() {
                     let db = item.min_db + scalar.clamp(0.0, 1.0) * (item.max_db - item.min_db);
                     // SAFETY: `idx < ch_count` on valid `IPerChannelDbLevel`.
-                    unsafe { pcd.SetLevel(idx as u32, db, None) }
+                    unsafe { pcd.SetLevel(u32::try_from(idx).unwrap_or(u32::MAX), db, None) }
                         .map_err(|e| map_win32_err(e, "IPerChannelDbLevel::SetLevel"))?;
                 }
                 Ok(AudioStateSnapshot {
@@ -1347,7 +1363,7 @@ impl AudioBackend for Win32AudioBackend {
         let root_h = HSTRING::from(POLICY_STORE_KEY_PREFIX);
         let mut root_key = HKEY::default();
         // SAFETY: Opens `HKCU\Software\Microsoft\Internet Explorer\LowRegistry\Audio\PolicyConfig\PropertyStore` read-only into `root_key`.
-        let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &root_h, None, KEY_READ, &mut root_key) };
+        let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &root_h, None, KEY_READ, &raw mut root_key) };
         if status == ERROR_FILE_NOT_FOUND || status == ERROR_NOT_FOUND {
             return Ok(Vec::new());
         }
@@ -1360,14 +1376,14 @@ impl AudioBackend for Win32AudioBackend {
         let mut idx = 0u32;
         loop {
             let mut name_buf = vec![0u16; 256];
-            let mut name_len = name_buf.len() as u32;
+            let mut name_len = u32::try_from(name_buf.len()).unwrap_or(u32::MAX);
             // SAFETY: `root_key` is open and `name_buf` has capacity `name_len` (256 UTF-16 code units).
             let enum_status = unsafe {
                 RegEnumKeyExW(
                     root_key,
                     idx,
                     Some(PWSTR(name_buf.as_mut_ptr())),
-                    &mut name_len,
+                    &raw mut name_len,
                     None,
                     None,
                     None,
@@ -1388,7 +1404,7 @@ impl AudioBackend for Win32AudioBackend {
             let subkey_h = HSTRING::from(subkey_name.as_str());
             let mut sub_hkey = HKEY::default();
             // SAFETY: Opens child `subkey_h` under valid `root_key` with `KEY_READ`, closed by `OwnedHKey`.
-            let open_sub = unsafe { RegOpenKeyExW(root_key, &subkey_h, None, KEY_READ, &mut sub_hkey) };
+            let open_sub = unsafe { RegOpenKeyExW(root_key, &subkey_h, None, KEY_READ, &raw mut sub_hkey) };
             if open_sub != ERROR_SUCCESS {
                 continue;
             }
@@ -1398,7 +1414,7 @@ impl AudioBackend for Win32AudioBackend {
             let bag_h = HSTRING::from(AUDIO_APP_PROPERTY_BAG_GUID);
             let mut bag_hkey = HKEY::default();
             // SAFETY: Opens property bag GUID subkey under valid `sub_hkey` with `KEY_READ`, closed by `OwnedHKey`.
-            let open_bag = unsafe { RegOpenKeyExW(sub_hkey, &bag_h, None, KEY_READ, &mut bag_hkey) };
+            let open_bag = unsafe { RegOpenKeyExW(sub_hkey, &bag_h, None, KEY_READ, &raw mut bag_hkey) };
             let (b3, b4, b5, raw_1sps) = if open_bag == ERROR_SUCCESS {
                 let _bag_guard = OwnedHKey(bag_hkey);
                 (
@@ -1429,7 +1445,7 @@ impl AudioBackend for Win32AudioBackend {
         let root_h = HSTRING::from(POLICY_STORE_KEY_PREFIX);
         let mut root_key = HKEY::default();
         // SAFETY: Opens `PropertyStore` root key under `HKCU` with `KEY_WRITE`, closed by `OwnedHKey`.
-        let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &root_h, None, KEY_WRITE, &mut root_key) };
+        let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &root_h, None, KEY_WRITE, &raw mut root_key) };
         if status != ERROR_SUCCESS {
             return Err(map_win32_status(status.0, "RegOpenKeyExW(PolicyConfig\\PropertyStore)"));
         }
@@ -1457,7 +1473,7 @@ impl AudioBackend for Win32AudioBackend {
                     REG_OPTION_NON_VOLATILE,
                     KEY_WRITE,
                     None,
-                    &mut sub_key,
+                    &raw mut sub_key,
                     None,
                 )
             };
@@ -1487,7 +1503,7 @@ impl AudioBackend for Win32AudioBackend {
                 REG_OPTION_NON_VOLATILE,
                 KEY_WRITE,
                 None,
-                &mut bag_key,
+                &raw mut bag_key,
                 None,
             )
         };
@@ -1561,14 +1577,14 @@ impl AudioBackend for Win32AudioBackend {
         let hinstance = unsafe { GetModuleHandleW(None) }.map_err(|e| map_win32_err(e, "GetModuleHandleW"))?;
         let class_name = w!("Winctl2RustWheelRawInput");
         let wc = WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            cbSize: u32::try_from(size_of::<WNDCLASSEXW>()).unwrap_or(u32::MAX),
             lpfnWndProc: Some(wheel_wnd_proc),
             hInstance: hinstance.into(),
             lpszClassName: class_name,
             ..Default::default()
         };
         // SAFETY: `wc` is a properly initialized `WNDCLASSEXW` structure.
-        let _atom = unsafe { RegisterClassExW(&wc) };
+        let _atom = unsafe { RegisterClassExW(&raw const wc) };
 
         // SAFETY: Creates a message-only (`HWND_MESSAGE`) raw-input sink window destroyed by `OwnedHwnd`.
         let hwnd = unsafe {
@@ -1597,7 +1613,7 @@ impl AudioBackend for Win32AudioBackend {
             hwndTarget: hwnd,
         };
         // SAFETY: Registers non-hooking `RIDEV_INPUTSINK` mouse device targeting `hwnd`, removed on drop by `RawInputGuard`.
-        unsafe { RegisterRawInputDevices(&[rid], size_of::<RAWINPUTDEVICE>() as u32) }
+        unsafe { RegisterRawInputDevices(&[rid], u32::try_from(size_of::<RAWINPUTDEVICE>()).unwrap_or(u32::MAX)) }
             .map_err(|e| map_win32_err(e, "RegisterRawInputDevices(RIDEV_INPUTSINK)"))?;
         let _raw_guard = RawInputGuard { registered: true };
 
@@ -1610,7 +1626,7 @@ impl AudioBackend for Win32AudioBackend {
         let mut msg = MSG::default();
         while Instant::now() < deadline && results.len() < opts.max_events {
             // SAFETY: Dequeues messages strictly for `hwnd` on the current thread into stack `msg`.
-            let ret = unsafe { GetMessageW(&mut msg, Some(hwnd), 0, 0) };
+            let ret = unsafe { GetMessageW(&raw mut msg, Some(hwnd), 0, 0) };
             if ret.0 <= 0 {
                 break;
             }
@@ -1646,10 +1662,13 @@ impl AudioBackend for Win32AudioBackend {
                     }
                 }
             }
+            // SAFETY: Translates `msg` just retrieved by `GetMessageW` on the current thread.
+            unsafe {
+                let _ = TranslateMessage(&raw const msg);
+            }
             // SAFETY: Dispatches `msg` just retrieved by `GetMessageW` on the current thread.
             unsafe {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+                DispatchMessageW(&raw const msg);
             }
         }
         // SAFETY: Cancels timer ID 1 on valid `hwnd` before `_hwnd_guard` destroys the window.
@@ -1673,7 +1692,7 @@ impl Win32AudioBackend {
         if let Some(part) = find_part_by_gid(start, sub_gid) {
             let mut ptr: *mut c_void = null_mut();
             // SAFETY: Activates `IAudioVolumeLevel` on valid `IPart` into `ptr`.
-            unsafe { part.Activate(CLSCTX_ALL.0, &IAudioVolumeLevel::IID, Some(&mut ptr)) }
+            unsafe { part.Activate(CLSCTX_ALL.0, &IAudioVolumeLevel::IID, Some(&raw mut ptr)) }
                 .map_err(|e| map_win32_err(e, "IPart::Activate(IAudioVolumeLevel)"))?;
             if ptr.is_null() {
                 return Err(WinctlError::HardwareUnavailable(
@@ -1704,7 +1723,7 @@ impl Win32AudioBackend {
         if let Some(part) = find_part_by_gid(start, sub_gid) {
             let mut ptr: *mut c_void = null_mut();
             // SAFETY: Activates `IAudioMute` on valid `IPart` into `ptr`.
-            unsafe { part.Activate(CLSCTX_ALL.0, &IAudioMute::IID, Some(&mut ptr)) }
+            unsafe { part.Activate(CLSCTX_ALL.0, &IAudioMute::IID, Some(&raw mut ptr)) }
                 .map_err(|e| map_win32_err(e, "IPart::Activate(IAudioMute)"))?;
             if ptr.is_null() {
                 return Err(WinctlError::HardwareUnavailable(
@@ -1772,7 +1791,7 @@ fn query_reg_sz(hkey: HKEY, name: Option<&str>) -> Option<String> {
     let mut reg_type = REG_VALUE_TYPE(0);
     let mut byte_len = 0u32;
     // SAFETY: Queries required byte size and value type of `pc` on open `hkey`.
-    let st = unsafe { RegQueryValueExW(hkey, pc, None, Some(&mut reg_type), None, Some(&mut byte_len)) };
+    let st = unsafe { RegQueryValueExW(hkey, pc, None, Some(&raw mut reg_type), None, Some(&raw mut byte_len)) };
     if st != ERROR_SUCCESS || reg_type != REG_SZ || byte_len == 0 {
         return None;
     }
@@ -1783,9 +1802,9 @@ fn query_reg_sz(hkey: HKEY, name: Option<&str>) -> Option<String> {
             hkey,
             pc,
             None,
-            Some(&mut reg_type),
+            Some(&raw mut reg_type),
             Some(buf.as_mut_ptr()),
-            Some(&mut byte_len),
+            Some(&raw mut byte_len),
         )
     };
     if read_st != ERROR_SUCCESS {
@@ -1814,7 +1833,16 @@ fn query_reg_binary(hkey: HKEY, name: &str) -> Option<Vec<u8>> {
     let mut reg_type = REG_VALUE_TYPE(0);
     let mut byte_len = 0u32;
     // SAFETY: Queries required byte size and value type of `name_h` on open `hkey`.
-    let st = unsafe { RegQueryValueExW(hkey, &name_h, None, Some(&mut reg_type), None, Some(&mut byte_len)) };
+    let st = unsafe {
+        RegQueryValueExW(
+            hkey,
+            &name_h,
+            None,
+            Some(&raw mut reg_type),
+            None,
+            Some(&raw mut byte_len),
+        )
+    };
     if st != ERROR_SUCCESS || reg_type != REG_BINARY || byte_len == 0 {
         return None;
     }
@@ -1825,9 +1853,9 @@ fn query_reg_binary(hkey: HKEY, name: &str) -> Option<Vec<u8>> {
             hkey,
             &name_h,
             None,
-            Some(&mut reg_type),
+            Some(&raw mut reg_type),
             Some(buf.as_mut_ptr()),
-            Some(&mut byte_len),
+            Some(&raw mut byte_len),
         )
     };
     if read_st != ERROR_SUCCESS {
@@ -1845,9 +1873,9 @@ unsafe extern "system" fn wheel_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
 
 fn read_mouse_wheel_delta(hraw: HRAWINPUT) -> Option<i16> {
     let mut size = 0u32;
-    let header_size = size_of::<RAWINPUTHEADER>() as u32;
+    let header_size = u32::try_from(size_of::<RAWINPUTHEADER>()).unwrap_or(u32::MAX);
     // SAFETY: Queries required `RAWINPUT` byte size for `hraw` by passing `None` buffer.
-    let r = unsafe { GetRawInputData(hraw, RID_INPUT, None, &mut size, header_size) };
+    let r = unsafe { GetRawInputData(hraw, RID_INPUT, None, &raw mut size, header_size) };
     if r == u32::MAX || (size as usize) < size_of::<RAWINPUT>() {
         return None;
     }
@@ -1858,7 +1886,7 @@ fn read_mouse_wheel_delta(hraw: HRAWINPUT) -> Option<i16> {
             hraw,
             RID_INPUT,
             Some(buf.as_mut_ptr().cast::<c_void>()),
-            &mut size,
+            &raw mut size,
             header_size,
         )
     };
@@ -1871,12 +1899,14 @@ fn read_mouse_wheel_delta(hraw: HRAWINPUT) -> Option<i16> {
         return None;
     }
     // SAFETY: `raw.header.dwType == RIM_TYPEMOUSE`, so `raw.data.mouse` union arm is active.
-    let flags = unsafe { raw.data.mouse.Anonymous.Anonymous.usButtonFlags };
-    if (flags & (RI_MOUSE_WHEEL as u16)) == 0 {
+    let mouse = unsafe { raw.data.mouse };
+    // SAFETY: `RAWMOUSE_0` union `Anonymous` struct holds `usButtonFlags`.
+    let flags = unsafe { mouse.Anonymous.Anonymous.usButtonFlags };
+    if (flags & u16::try_from(RI_MOUSE_WHEEL).unwrap_or(u16::MAX)) == 0 {
         return None;
     }
     // SAFETY: `RI_MOUSE_WHEEL` bit is set in `usButtonFlags`, so `usButtonData` holds signed wheel delta.
-    let delta = unsafe { raw.data.mouse.Anonymous.Anonymous.usButtonData as i16 };
+    let delta = unsafe { mouse.Anonymous.Anonymous.usButtonData as i16 };
     Some(delta)
 }
 
@@ -1888,7 +1918,7 @@ fn is_vk_down(vk: u16) -> bool {
 fn capture_pointer_context(wheel_delta: i16) -> PointerWheelEvent {
     let mut pt = POINT::default();
     // SAFETY: `pt` is a valid stack `POINT` out-pointer.
-    let _ = unsafe { GetCursorPos(&mut pt) };
+    let _ = unsafe { GetCursorPos(&raw mut pt) };
 
     let mut over_taskbar = false;
     // SAFETY: Searches for standard Explorer taskbar class `"Shell_TrayWnd"`.
@@ -1896,7 +1926,7 @@ fn capture_pointer_context(wheel_delta: i16) -> PointerWheelEvent {
     if let Ok(tray) = tray_res {
         let mut rect = RECT::default();
         // SAFETY: `rect` is a valid stack `RECT` out-pointer.
-        let rect_ok = unsafe { GetWindowRect(tray, &mut rect) }.is_ok();
+        let rect_ok = unsafe { GetWindowRect(tray, &raw mut rect) }.is_ok();
         if rect_ok && pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < rect.bottom {
             over_taskbar = true;
         }
@@ -1907,11 +1937,11 @@ fn capture_pointer_context(wheel_delta: i16) -> PointerWheelEvent {
     let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
     if !hmon.is_invalid() {
         let mut mi = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
+            cbSize: u32::try_from(size_of::<MONITORINFO>()).unwrap_or(u32::MAX),
             ..Default::default()
         };
         // SAFETY: `mi.cbSize` is initialized to `size_of::<MONITORINFO>()`.
-        let info_ok = unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool();
+        let info_ok = unsafe { GetMonitorInfoW(hmon, &raw mut mi) }.as_bool();
         if info_ok {
             const EDGE_PX: i32 = 8;
             if pt.x <= mi.rcMonitor.left + EDGE_PX {

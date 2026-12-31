@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Keeps `metadata.json`, `smithery.yaml`, `mcp.json`, and the README in step
 //! with the tools the MCP server actually lists, so hand-typed tool counts and
 //! manifests cannot drift again.

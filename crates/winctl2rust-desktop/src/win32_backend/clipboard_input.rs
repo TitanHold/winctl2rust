@@ -163,14 +163,14 @@ pub(super) fn monitor_clipboard_update_impl(timeout_ms: u32) -> WinctlResult<Opt
     let hinst = unsafe { GetModuleHandleW(None) }.map_err(|e| map_win32_err(e, "GetModuleHandleW"))?;
     let class_name = w!("WinctlClipboardListenerClass");
     let wc = WNDCLASSEXW {
-        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        cbSize: u32::try_from(size_of::<WNDCLASSEXW>()).unwrap_or(u32::MAX),
         lpfnWndProc: Some(clipboard_listener_wndproc),
         hInstance: hinst.into(),
         lpszClassName: class_name,
         ..Default::default()
     };
     // SAFETY: `wc` is a properly initialized `WNDCLASSEXW` structure.
-    let _ = unsafe { RegisterClassExW(&wc) };
+    let _ = unsafe { RegisterClassExW(&raw const wc) };
 
     // SAFETY: Creates a message-only window (`HWND_MESSAGE`) owned by this thread.
     let hwnd = unsafe {
@@ -201,7 +201,7 @@ pub(super) fn monitor_clipboard_update_impl(timeout_ms: u32) -> WinctlResult<Opt
     let mut saw_update = false;
     while Instant::now() < deadline {
         // SAFETY: Polls thread message queue for `hwnd` with stack `MSG` out-pointer.
-        let has_msg = unsafe { PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE) }.as_bool();
+        let has_msg = unsafe { PeekMessageW(&raw mut msg, Some(hwnd), 0, 0, PM_REMOVE) }.as_bool();
         if has_msg {
             if msg.message == WM_CLIPBOARDUPDATE {
                 saw_update = true;
@@ -209,8 +209,11 @@ pub(super) fn monitor_clipboard_update_impl(timeout_ms: u32) -> WinctlResult<Opt
             }
             // SAFETY: `msg` was just dequeued by `PeekMessageW` on the current thread.
             unsafe {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+                let _ = TranslateMessage(&raw const msg);
+            }
+            // SAFETY: `msg` was just translated by `TranslateMessage` on the current thread.
+            unsafe {
+                DispatchMessageW(&raw const msg);
             }
         } else {
             std::thread::sleep(Duration::from_millis(15));
@@ -228,7 +231,7 @@ pub(super) fn monitor_clipboard_update_impl(timeout_ms: u32) -> WinctlResult<Opt
 pub(super) fn probe_hotkeys_impl() -> WinctlResult<Vec<HotkeyEntry>> {
     let mut results = Vec::new();
     for (idx, (mods, vk)) in common_hotkey_probe_candidates().into_iter().enumerate() {
-        let id = (idx as i32) + 0x4100;
+        let id = i32::try_from(idx).unwrap_or(0) + 0x4100;
         // SAFETY: Non-invasively probes global hotkey availability on the current thread queue (`hwnd = None`).
         let probe = unsafe { RegisterHotKey(None, id, HOT_KEY_MODIFIERS(mods), vk) };
         match probe {

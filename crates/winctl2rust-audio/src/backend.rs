@@ -778,7 +778,7 @@ impl AudioBackend for MockAudioBackend {
             .collect();
         let avg = clamped_pcts.iter().sum::<f32>() / clamped_pcts.len() as f32;
         item.channel_volumes = clamped_pcts;
-        item.channels = item.channel_volumes.len() as u32;
+        item.channels = u32::try_from(item.channel_volumes.len()).unwrap_or(u32::MAX);
         item.volume_percent = avg;
         self.action_log
             .lock()

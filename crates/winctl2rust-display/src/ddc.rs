@@ -794,7 +794,7 @@ impl ActionCommand for DdcSetVcpAction {
                         entry.vcp_name, input.value, entry.max_value
                     ))));
                 }
-                let val_u16 = input.value as u16;
+                let val_u16 = u16::try_from(input.value).unwrap_or(u16::MAX);
                 if !entry.possible_values.is_empty() && !entry.possible_values.contains(&val_u16) {
                     return Err(McpToolError::from(WinctlError::InvalidInput(format!(
                         "DDC/CI VCP {vcp_code:#04X} ({}) value {:#04X} is not in supported values {:?}",

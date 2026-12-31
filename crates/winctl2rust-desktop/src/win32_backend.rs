@@ -259,14 +259,14 @@ mod tests {
         let hinst = unsafe { GetModuleHandleW(None) }.unwrap();
         let class_name = w!("WinctlTestTreePropsClass");
         let wc = WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            cbSize: u32::try_from(size_of::<WNDCLASSEXW>()).unwrap_or(u32::MAX),
             lpfnWndProc: Some(clipboard_listener_wndproc),
             hInstance: hinst.into(),
             lpszClassName: class_name,
             ..Default::default()
         };
         // SAFETY: Registers test window class with valid `WNDCLASSEXW`.
-        let _ = unsafe { RegisterClassExW(&wc) };
+        let _ = unsafe { RegisterClassExW(&raw const wc) };
 
         // SAFETY: Creates hidden layered top-level window destroyed by `_top_guard` on scope exit.
         let top = unsafe {
@@ -354,7 +354,7 @@ mod tests {
         let mut depth_cache = HashMap::from([(top_id, 0u32)]);
         let get_parent = |id: u64| {
             // SAFETY: `GetAncestor` safely resolves parent `HWND` for live test windows.
-            hwnd_to_u64(unsafe { GetAncestor(HWND(id as usize as *mut c_void), GA_PARENT) })
+            hwnd_to_u64(unsafe { GetAncestor(HWND(usize::try_from(id).unwrap_or(0) as *mut c_void), GA_PARENT) })
         };
         assert_eq!(resolve_window_depth_with(child_id, &mut depth_cache, get_parent), 1);
         assert_eq!(

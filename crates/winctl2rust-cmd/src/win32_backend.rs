@@ -172,11 +172,10 @@ impl OwnedVariant {
 
     fn from_i32(value: i32) -> Self {
         let mut v = VARIANT::default();
-        // SAFETY: `v` is a freshly zeroed `VARIANT`; setting `vt = VT_I4` and `lVal` initializes a valid 32-bit integer variant.
-        unsafe {
-            (*v.Anonymous.Anonymous).vt = VT_I4;
-            (*v.Anonymous.Anonymous).Anonymous.lVal = value;
-        }
+        // SAFETY: `v` is a freshly zeroed `VARIANT`; obtaining `&mut` to `Anonymous.Anonymous` initializes the active variant payload.
+        let anon_mut = unsafe { &mut *v.Anonymous.Anonymous };
+        anon_mut.vt = VT_I4;
+        anon_mut.Anonymous.lVal = value;
         Self(v)
     }
 
@@ -189,7 +188,7 @@ impl Drop for OwnedVariant {
     fn drop(&mut self) {
         // SAFETY: `self.0` is a valid initialized `VARIANT` (`VT_EMPTY` or `VT_I4`) cleared once on drop.
         unsafe {
-            let _ = VariantClear(&mut self.0);
+            let _ = VariantClear(&raw mut self.0);
         }
     }
 }
@@ -223,7 +222,7 @@ impl ProcAttrListGuard {
         let mut size = 0usize;
         // SAFETY: First call with `None` buffer queries required byte size into `size`.
         unsafe {
-            let _ = InitializeProcThreadAttributeList(None, attribute_count, None, &mut size);
+            let _ = InitializeProcThreadAttributeList(None, attribute_count, None, &raw mut size);
         }
         if size == 0 {
             return Err(WinctlError::Win32 {
@@ -235,7 +234,7 @@ impl ProcAttrListGuard {
         let mut storage = vec![0u64; words];
         let attr_list = LPPROC_THREAD_ATTRIBUTE_LIST(storage.as_mut_ptr().cast::<c_void>());
         // SAFETY: `storage` is 8-byte aligned and holds at least `size` bytes, and `_storage` is kept alive alongside `attr_list`.
-        unsafe { InitializeProcThreadAttributeList(Some(attr_list), attribute_count, None, &mut size) }
+        unsafe { InitializeProcThreadAttributeList(Some(attr_list), attribute_count, None, &raw mut size) }
             .map_err(|e| map_win32_err(e, "InitializeProcThreadAttributeList"))?;
         Ok(Self {
             _storage: storage,
@@ -335,9 +334,12 @@ impl CmdBackend for Win32CmdBackend {
                         }
                         return Err(WinctlError::win32(0, "GlobalLock returned null"));
                     }
-                    // SAFETY: `ptr` points to `byte_len` bytes (`wide.len()` u16 units) and `wide` is disjoint; unlocked immediately after copy.
+                    // SAFETY: `ptr` points to `byte_len` bytes (`wide.len()` u16 units) and `wide` is disjoint.
                     unsafe {
                         copy_nonoverlapping(wide.as_ptr(), ptr.cast::<u16>(), wide.len());
+                    }
+                    // SAFETY: `hglobal` was locked above and copy is complete.
+                    unsafe {
                         let _ = GlobalUnlock(hglobal);
                     }
                     // SAFETY: Clipboard is open and `hglobal` is unlocked; ownership transfers to the OS on `Ok`.
@@ -466,35 +468,40 @@ impl CmdBackend for Win32CmdBackend {
                 description,
             } => {
                 let _com = ComApartmentGuard::init(false)?;
+                let clsid_shell_link = ShellLink;
                 // SAFETY: COM is initialized via `_com`; creates in-proc `ShellLink` COM object.
-                let link: IShellLinkW = unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }
-                    .map_err(|e| map_win32_err(e, "CoCreateInstance(ShellLink)"))?;
-                // SAFETY: Invokes standard `IShellLinkW` property setters with valid temporary `HSTRING` buffers.
-                unsafe {
-                    link.SetPath(&HSTRING::from(target.as_str()))
-                        .map_err(|e| map_win32_err(e, "IShellLinkW::SetPath"))?;
-                    if let Some(a) = args {
-                        link.SetArguments(&HSTRING::from(a.as_str()))
-                            .map_err(|e| map_win32_err(e, "IShellLinkW::SetArguments"))?;
-                    }
-                    if let Some(wd) = working_dir {
-                        link.SetWorkingDirectory(&HSTRING::from(wd.as_str()))
-                            .map_err(|e| map_win32_err(e, "IShellLinkW::SetWorkingDirectory"))?;
-                    }
-                    if let Some(desc) = description {
-                        link.SetDescription(&HSTRING::from(desc.as_str()))
-                            .map_err(|e| map_win32_err(e, "IShellLinkW::SetDescription"))?;
-                    }
-                    if let Some(icon) = icon_file {
-                        link.SetIconLocation(&HSTRING::from(icon.as_str()), icon_idx.unwrap_or(0))
-                            .map_err(|e| map_win32_err(e, "IShellLinkW::SetIconLocation"))?;
-                    }
-                    link.SetShowCmd(sw_from_window_state(*show_cmd))
-                        .map_err(|e| map_win32_err(e, "IShellLinkW::SetShowCmd"))?;
-                    if let Some(hk) = hotkey {
-                        link.SetHotkey(*hk)
-                            .map_err(|e| map_win32_err(e, "IShellLinkW::SetHotkey"))?;
-                    }
+                let link: IShellLinkW =
+                    unsafe { CoCreateInstance(&raw const clsid_shell_link, None, CLSCTX_INPROC_SERVER) }
+                        .map_err(|e| map_win32_err(e, "CoCreateInstance(ShellLink)"))?;
+                // SAFETY: `link` is a valid `IShellLinkW` and temporary `HSTRING` outlives the call.
+                unsafe { link.SetPath(&HSTRING::from(target.as_str())) }
+                    .map_err(|e| map_win32_err(e, "IShellLinkW::SetPath"))?;
+                if let Some(a) = args {
+                    // SAFETY: `link` is a valid `IShellLinkW` and temporary `HSTRING` outlives the call.
+                    unsafe { link.SetArguments(&HSTRING::from(a.as_str())) }
+                        .map_err(|e| map_win32_err(e, "IShellLinkW::SetArguments"))?;
+                }
+                if let Some(wd) = working_dir {
+                    // SAFETY: `link` is a valid `IShellLinkW` and temporary `HSTRING` outlives the call.
+                    unsafe { link.SetWorkingDirectory(&HSTRING::from(wd.as_str())) }
+                        .map_err(|e| map_win32_err(e, "IShellLinkW::SetWorkingDirectory"))?;
+                }
+                if let Some(desc) = description {
+                    // SAFETY: `link` is a valid `IShellLinkW` and temporary `HSTRING` outlives the call.
+                    unsafe { link.SetDescription(&HSTRING::from(desc.as_str())) }
+                        .map_err(|e| map_win32_err(e, "IShellLinkW::SetDescription"))?;
+                }
+                if let Some(icon) = icon_file {
+                    // SAFETY: `link` is a valid `IShellLinkW` and temporary `HSTRING` outlives the call.
+                    unsafe { link.SetIconLocation(&HSTRING::from(icon.as_str()), icon_idx.unwrap_or(0)) }
+                        .map_err(|e| map_win32_err(e, "IShellLinkW::SetIconLocation"))?;
+                }
+                // SAFETY: `link` is a valid `IShellLinkW`.
+                unsafe { link.SetShowCmd(sw_from_window_state(*show_cmd)) }
+                    .map_err(|e| map_win32_err(e, "IShellLinkW::SetShowCmd"))?;
+                if let Some(hk) = hotkey {
+                    // SAFETY: `link` is a valid `IShellLinkW`.
+                    unsafe { link.SetHotkey(*hk) }.map_err(|e| map_win32_err(e, "IShellLinkW::SetHotkey"))?;
                 }
                 let safe_title = validate_shortcut_title(title)?;
                 let mut lnk_path = PathBuf::from(folder);
@@ -543,7 +550,7 @@ impl CmdBackend for Win32CmdBackend {
                         REG_OPTION_NON_VOLATILE,
                         KEY_WRITE,
                         None,
-                        &mut hkey,
+                        &raw mut hkey,
                         None,
                     )
                 };
@@ -587,22 +594,22 @@ impl CmdBackend for Win32CmdBackend {
                     }
                     ServiceAction::Stop => {
                         // SAFETY: Sends `SERVICE_CONTROL_STOP` to valid `svc` with stack `status` out-pointer.
-                        unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut status) }
+                        unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &raw mut status) }
                             .map_err(|e| map_win32_err(e, "ControlService(STOP)"))?
                     }
                     ServiceAction::Pause => {
                         // SAFETY: Sends `SERVICE_CONTROL_PAUSE` to valid `svc` with stack `status` out-pointer.
-                        unsafe { ControlService(svc, SERVICE_CONTROL_PAUSE, &mut status) }
+                        unsafe { ControlService(svc, SERVICE_CONTROL_PAUSE, &raw mut status) }
                             .map_err(|e| map_win32_err(e, "ControlService(PAUSE)"))?
                     }
                     ServiceAction::Continue => {
                         // SAFETY: Sends `SERVICE_CONTROL_CONTINUE` to valid `svc` with stack `status` out-pointer.
-                        unsafe { ControlService(svc, SERVICE_CONTROL_CONTINUE, &mut status) }
+                        unsafe { ControlService(svc, SERVICE_CONTROL_CONTINUE, &raw mut status) }
                             .map_err(|e| map_win32_err(e, "ControlService(CONTINUE)"))?
                     }
                     ServiceAction::Restart => {
                         // SAFETY: Requests stop on valid `svc`, waits briefly, then starts `svc`.
-                        let _ = unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut status) };
+                        let _ = unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &raw mut status) };
                         thread::sleep(Duration::from_millis(250));
                         // SAFETY: `svc` was opened with `SERVICE_START | SERVICE_STOP`.
                         unsafe { StartServiceW(svc, None) }.map_err(|e| map_win32_err(e, "StartServiceW"))?;
@@ -696,7 +703,7 @@ impl CmdBackend for Win32CmdBackend {
                             let mut pid = 0u32;
                             // SAFETY: `pid` is a valid stack `u32` out-pointer.
                             unsafe {
-                                let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                                let _ = GetWindowThreadProcessId(hwnd, Some(&raw mut pid));
                             }
                             if matching_pids.contains(&pid) {
                                 matched.push(hwnd);
@@ -770,7 +777,7 @@ impl CmdBackend for Win32CmdBackend {
                                         LPARAM(wide.as_ptr() as isize),
                                         SMTO_ABORTIFHUNG,
                                         2000,
-                                        Some(&mut _res),
+                                        Some(&raw mut _res),
                                     );
                                 }
                             }
@@ -840,7 +847,10 @@ impl CmdBackend for Win32CmdBackend {
                 };
                 let code = hinst.0 as usize;
                 if code <= 32 {
-                    return Err(WinctlError::win32(code as u32, "ShellExecuteW"));
+                    return Err(WinctlError::win32(
+                        u32::try_from(code).unwrap_or(u32::MAX),
+                        "ShellExecuteW",
+                    ));
                 }
                 Ok(ScriptStepResult {
                     verb: "shellexec".to_string(),
@@ -908,7 +918,7 @@ impl CmdBackend for Win32CmdBackend {
             let dir_h = profile.working_dir.as_deref().map(HSTRING::from);
 
             let mut sei = SHELLEXECUTEINFOW {
-                cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+                cbSize: u32::try_from(size_of::<SHELLEXECUTEINFOW>()).unwrap_or(u32::MAX),
                 fMask: SEE_MASK_NOCLOSEPROCESS,
                 lpVerb: PCWSTR(verb_h.as_ptr()),
                 lpFile: PCWSTR(file_h.as_ptr()),
@@ -918,18 +928,22 @@ impl CmdBackend for Win32CmdBackend {
                 ..Default::default()
             };
             // SAFETY: `sei` and all referenced `HSTRING` buffers live on this stack frame; returned `hProcess` is wrapped in `OwnedHandle`.
-            unsafe { ShellExecuteExW(&mut sei) }.map_err(|e| map_win32_err(e, "ShellExecuteExW(runas)"))?;
+            unsafe { ShellExecuteExW(&raw mut sei) }.map_err(|e| map_win32_err(e, "ShellExecuteExW(runas)"))?;
             let _proc_guard = OwnedHandle(sei.hProcess);
             let pid = if !sei.hProcess.is_invalid() {
                 // SAFETY: `sei.hProcess` is a valid process handle owned by `_proc_guard`.
                 unsafe {
                     let _ = SetPriorityClass(sei.hProcess, priority_flag(profile.priority_class));
-                    if let Some(mask) = profile.affinity_mask {
+                }
+                if let Some(mask) = profile.affinity_mask {
+                    // SAFETY: `sei.hProcess` is a valid process handle owned by `_proc_guard`.
+                    unsafe {
                         let _ = SetProcessAffinityMask(sei.hProcess, mask);
                     }
-                    let raw_pid = GetProcessId(sei.hProcess);
-                    (raw_pid != 0).then_some(raw_pid)
                 }
+                // SAFETY: `sei.hProcess` is a valid process handle owned by `_proc_guard`.
+                let raw_pid = unsafe { GetProcessId(sei.hProcess) };
+                (raw_pid != 0).then_some(raw_pid)
             } else {
                 None
             };
@@ -962,9 +976,9 @@ impl CmdBackend for Win32CmdBackend {
         }
 
         let si = STARTUPINFOW {
-            cb: size_of::<STARTUPINFOW>() as u32,
+            cb: u32::try_from(size_of::<STARTUPINFOW>()).unwrap_or(u32::MAX),
             dwFlags: STARTF_USESHOWWINDOW,
-            wShowWindow: sw_from_window_state(profile.window_state).0 as u16,
+            wShowWindow: u16::try_from(sw_from_window_state(profile.window_state).0).unwrap_or(0),
             ..Default::default()
         };
         let mut pi = PROCESS_INFORMATION::default();
@@ -979,8 +993,8 @@ impl CmdBackend for Win32CmdBackend {
                 flags,
                 Some(env_block.as_ptr().cast::<c_void>()),
                 dir_h.as_ref().map(|h| PCWSTR(h.as_ptr())).unwrap_or(PCWSTR::null()),
-                &si,
-                &mut pi,
+                &raw const si,
+                &raw mut pi,
             )
         }
         .map_err(|e| map_win32_err(e, "CreateProcessW"))?;
@@ -1015,13 +1029,13 @@ impl CmdBackend for Win32CmdBackend {
         let _guard = OwnedHandle(snap);
 
         let mut entry = PROCESSENTRY32W {
-            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            dwSize: u32::try_from(size_of::<PROCESSENTRY32W>()).unwrap_or(u32::MAX),
             ..Default::default()
         };
         let mut out = Vec::new();
 
         // SAFETY: `snap` is a valid snapshot handle and `entry.dwSize` is initialized to `size_of::<PROCESSENTRY32W>()`.
-        let first_ok = unsafe { Process32FirstW(snap, &mut entry) }.is_ok();
+        let first_ok = unsafe { Process32FirstW(snap, &raw mut entry) }.is_ok();
         if first_ok {
             loop {
                 let nul = entry
@@ -1043,7 +1057,7 @@ impl CmdBackend for Win32CmdBackend {
                     elevation_hint: hint,
                 });
                 // SAFETY: Advances enumeration on valid `snap` into initialized `entry`.
-                let next_res = unsafe { Process32NextW(snap, &mut entry) };
+                let next_res = unsafe { Process32NextW(snap, &raw mut entry) };
                 if next_res.is_err() {
                     break;
                 }
@@ -1079,7 +1093,7 @@ impl CmdBackend for Win32CmdBackend {
                 attr_guard.raw(),
                 0,
                 PROC_THREAD_ATTRIBUTE_PARENT_PROCESS_VALUE,
-                Some((&raw_parent as *const HANDLE).cast::<c_void>()),
+                Some((&raw const raw_parent).cast::<c_void>()),
                 size_of::<HANDLE>(),
                 None,
                 None,
@@ -1098,7 +1112,7 @@ impl CmdBackend for Win32CmdBackend {
 
         // SAFETY: `STARTUPINFOEXW` is a plain-old-data C struct valid when zeroed.
         let mut si_ex: STARTUPINFOEXW = unsafe { zeroed() };
-        si_ex.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        si_ex.StartupInfo.cb = u32::try_from(size_of::<STARTUPINFOEXW>()).unwrap_or(u32::MAX);
         si_ex.lpAttributeList = attr_guard.raw();
 
         let mut pi = PROCESS_INFORMATION::default();
@@ -1113,8 +1127,8 @@ impl CmdBackend for Win32CmdBackend {
                 flags,
                 None,
                 dir_h.as_ref().map(|h| PCWSTR(h.as_ptr())).unwrap_or(PCWSTR::null()),
-                &si_ex.StartupInfo,
-                &mut pi,
+                &raw const si_ex.StartupInfo,
+                &raw mut pi,
             )
         }
         .map_err(|e| map_win32_err(e, "CreateProcessW(EXTENDED_STARTUPINFO_PRESENT)"))?;
@@ -1219,19 +1233,17 @@ impl CmdBackend for Win32CmdBackend {
         } else {
             TASK_LOGON_S4U
         };
-        // SAFETY: Sets logon type and run level on valid `IPrincipal`.
+        // SAFETY: Sets logon type on valid `IPrincipal`.
+        unsafe { principal.SetLogonType(logon_type) }.map_err(|e| map_win32_err(e, "IPrincipal::SetLogonType"))?;
+        // SAFETY: Sets run level on valid `IPrincipal`.
         unsafe {
-            principal
-                .SetLogonType(logon_type)
-                .map_err(|e| map_win32_err(e, "IPrincipal::SetLogonType"))?;
-            principal
-                .SetRunLevel(if req.highest_privileges {
-                    TASK_RUNLEVEL_HIGHEST
-                } else {
-                    TASK_RUNLEVEL_LUA
-                })
-                .map_err(|e| map_win32_err(e, "IPrincipal::SetRunLevel"))?;
+            principal.SetRunLevel(if req.highest_privileges {
+                TASK_RUNLEVEL_HIGHEST
+            } else {
+                TASK_RUNLEVEL_LUA
+            })
         }
+        .map_err(|e| map_win32_err(e, "IPrincipal::SetRunLevel"))?;
 
         let start_boundary = req.run_at.resolve_start_boundary(Local::now())?;
         // SAFETY: Accesses trigger collection on valid `def`.
@@ -1242,15 +1254,11 @@ impl CmdBackend for Win32CmdBackend {
         let time_trigger: ITimeTrigger = trigger
             .cast()
             .map_err(|e| map_win32_err(e, "ITrigger::cast<ITimeTrigger>"))?;
-        // SAFETY: Sets RFC3339 start boundary `BSTR` and enables `time_trigger`.
-        unsafe {
-            time_trigger
-                .SetStartBoundary(&BSTR::from(start_boundary.as_str()))
-                .map_err(|e| map_win32_err(e, "ITimeTrigger::SetStartBoundary"))?;
-            time_trigger
-                .SetEnabled(VARIANT_TRUE)
-                .map_err(|e| map_win32_err(e, "ITimeTrigger::SetEnabled"))?;
-        }
+        // SAFETY: Sets RFC3339 start boundary `BSTR` on `time_trigger`.
+        unsafe { time_trigger.SetStartBoundary(&BSTR::from(start_boundary.as_str())) }
+            .map_err(|e| map_win32_err(e, "ITimeTrigger::SetStartBoundary"))?;
+        // SAFETY: Enables `time_trigger`.
+        unsafe { time_trigger.SetEnabled(VARIANT_TRUE) }.map_err(|e| map_win32_err(e, "ITimeTrigger::SetEnabled"))?;
 
         // SAFETY: Accesses action collection on valid `def`.
         let actions = unsafe { def.Actions() }.map_err(|e| map_win32_err(e, "ITaskDefinition::Actions"))?;
@@ -1260,18 +1268,18 @@ impl CmdBackend for Win32CmdBackend {
         let exec: IExecAction = action
             .cast()
             .map_err(|e| map_win32_err(e, "IAction::cast<IExecAction>"))?;
-        // SAFETY: Populates executable path, optional arguments, and optional working directory on `IExecAction`.
-        unsafe {
-            exec.SetPath(&BSTR::from(req.command.as_str()))
-                .map_err(|e| map_win32_err(e, "IExecAction::SetPath"))?;
-            if let Some(ref a) = req.arguments {
-                exec.SetArguments(&BSTR::from(a.as_str()))
-                    .map_err(|e| map_win32_err(e, "IExecAction::SetArguments"))?;
-            }
-            if let Some(ref wd) = req.working_dir {
-                exec.SetWorkingDirectory(&BSTR::from(wd.as_str()))
-                    .map_err(|e| map_win32_err(e, "IExecAction::SetWorkingDirectory"))?;
-            }
+        // SAFETY: Populates executable path on `IExecAction`.
+        unsafe { exec.SetPath(&BSTR::from(req.command.as_str())) }
+            .map_err(|e| map_win32_err(e, "IExecAction::SetPath"))?;
+        if let Some(ref a) = req.arguments {
+            // SAFETY: Populates optional arguments on `IExecAction`.
+            unsafe { exec.SetArguments(&BSTR::from(a.as_str())) }
+                .map_err(|e| map_win32_err(e, "IExecAction::SetArguments"))?;
+        }
+        if let Some(ref wd) = req.working_dir {
+            // SAFETY: Populates optional working directory on `IExecAction`.
+            unsafe { exec.SetWorkingDirectory(&BSTR::from(wd.as_str())) }
+                .map_err(|e| map_win32_err(e, "IExecAction::SetWorkingDirectory"))?;
         }
 
         // SAFETY: Registers `def` in `folder` with valid `BSTR` task name and empty optional `VARIANT` credentials.
@@ -1346,7 +1354,7 @@ fn wait_and_read_exit_code(handle: HANDLE, timeout_ms: u32) -> WinctlResult<Opti
     }
     let mut code = 0u32;
     // SAFETY: Process handle is signaled (`WAIT_OBJECT_0`) and owned by caller's `OwnedHandle`.
-    if unsafe { GetExitCodeProcess(handle, &mut code) }.is_ok() {
+    if unsafe { GetExitCodeProcess(handle, &raw mut code) }.is_ok() {
         Ok(Some(code))
     } else {
         Ok(None)
@@ -1363,10 +1371,10 @@ fn extract_task_command(task: &IRegisteredTask) -> Option<String> {
     let exec: IExecAction = first.cast().ok()?;
     let mut path_bstr = BSTR::new();
     // SAFETY: `path_bstr` is a valid stack `BSTR` out-pointer.
-    unsafe { exec.Path(&mut path_bstr) }.ok()?;
+    unsafe { exec.Path(&raw mut path_bstr) }.ok()?;
     let mut args_bstr = BSTR::new();
     // SAFETY: `args_bstr` is a valid stack `BSTR` out-pointer.
-    let _ = unsafe { exec.Arguments(&mut args_bstr) };
+    let _ = unsafe { exec.Arguments(&raw mut args_bstr) };
     let path_s = path_bstr.to_string();
     let args_s = args_bstr.to_string();
     if args_s.is_empty() {
@@ -1504,7 +1512,7 @@ fn enumerate_top_level_windows(only_visible: bool) -> WinctlResult<Vec<HWND>> {
         only_visible,
         hwnds: Vec::new(),
     };
-    let lparam = LPARAM((&mut state as *mut EnumWindowsState) as isize);
+    let lparam = LPARAM((&raw mut state) as isize);
     // SAFETY: Resets thread-local Win32 error prior to `EnumWindows`.
     unsafe { SetLastError(ERROR_SUCCESS) };
     // SAFETY: `state` outlives the synchronous `EnumWindows` call.

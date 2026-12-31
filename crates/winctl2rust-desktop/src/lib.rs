@@ -460,7 +460,7 @@ mod tests {
 
         // 2. Duplicate/overlapping face sfnt_offset in ttcf must be rejected
         let mut dup_face_ttcf = base_ttcf.clone();
-        dup_face_ttcf[16..20].copy_from_slice(&(face0_off as u32).to_be_bytes());
+        dup_face_ttcf[16..20].copy_from_slice(&u32::try_from(face0_off).unwrap_or(u32::MAX).to_be_bytes());
         assert!(matches!(
             parse_font_bytes(&dup_face_ttcf),
             Err(WinctlError::ParseError(_))
