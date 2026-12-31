@@ -21,8 +21,16 @@ license = "Apache-2.0"
 repository = "https://github.com/TitanHold/winctl2rust"
 authors = ["Winctl2Rust Contributors"]
 
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+ptr_as_ptr = "deny"
+borrow_as_ptr = "deny"
+cast_possible_truncation = "warn"
 
 [workspace.dependencies]
 guap-table = { path = "../guap-kit/crates/guap-table" }

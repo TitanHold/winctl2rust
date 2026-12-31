@@ -339,7 +339,12 @@ pub fn parse_font_bytes(bytes: &[u8]) -> WinctlResult<Vec<ParsedFontFace>> {
 
         let mut faces = Vec::with_capacity(num_fonts);
         for (i, sfnt_offset) in face_offsets.into_iter().enumerate() {
-            faces.push(parse_sfnt_at_with_reserved(bytes, sfnt_offset, i as u32, &reserved)?);
+            faces.push(parse_sfnt_at_with_reserved(
+                bytes,
+                sfnt_offset,
+                u32::try_from(i).unwrap_or(u32::MAX),
+                &reserved,
+            )?);
         }
         Ok(faces)
     } else {

@@ -368,7 +368,7 @@ impl ClipboardArchive {
             out.push(ClipHistEntry {
                 entry_id: entry_id_i.max(0) as u64,
                 captured_at,
-                format_id: format_id_i.clamp(0, i64::from(u32::MAX)) as u32,
+                format_id: u32::try_from(format_id_i.clamp(0, i64::from(u32::MAX))).unwrap_or(u32::MAX),
                 format_name,
                 size_bytes: size_i.max(0) as u64,
                 text_preview,
@@ -425,7 +425,7 @@ impl ClipboardArchive {
             out.push(ClipHistEntry {
                 entry_id: entry_id_i.max(0) as u64,
                 captured_at,
-                format_id: format_id_i.max(0) as u32,
+                format_id: u32::try_from(format_id_i.max(0)).unwrap_or(u32::MAX),
                 format_name,
                 size_bytes: size_i.max(0) as u64,
                 sha256,
@@ -489,7 +489,7 @@ impl ClipboardArchive {
             return Ok(Some(ClipHistEntry {
                 entry_id: entry_id_i.max(0) as u64,
                 captured_at,
-                format_id: format_id_i.max(0) as u32,
+                format_id: u32::try_from(format_id_i.max(0)).unwrap_or(u32::MAX),
                 format_name,
                 size_bytes: size_i.max(0) as u64,
                 sha256,

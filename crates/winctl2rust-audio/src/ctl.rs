@@ -584,7 +584,8 @@ pub fn execute_ctl(
             (Some(json!({ "state": "Disabled" })), json!(false), 0, true)
         }
         AudioCtlVerb::GetPercent { .. } => {
-            let code = (item.volume_percent * 10.0).round() as i32;
+            #[allow(clippy::cast_possible_truncation)]
+            let code = (item.volume_percent * 10.0).round().clamp(-100_000.0, 100_000.0) as i32;
             (None, json!(item.volume_percent), code, false)
         }
         AudioCtlVerb::GetMute { .. } => {
@@ -592,7 +593,8 @@ pub fn execute_ctl(
             (None, json!(item.muted), code, false)
         }
         AudioCtlVerb::GetDecibel { .. } => {
-            let code = (item.volume_db * 10.0).round() as i32;
+            #[allow(clippy::cast_possible_truncation)]
+            let code = (item.volume_db * 10.0).round().clamp(-100_000.0, 100_000.0) as i32;
             (None, json!(item.volume_db), code, false)
         }
     };
@@ -785,6 +787,7 @@ impl ActionCommand for AudioCtlAction {
         let verb_lower = verb.trim().to_ascii_lowercase();
         let restored = match verb_lower.as_str() {
             "/setvolume" | "/changevolume" => {
+                #[allow(clippy::cast_possible_truncation)]
                 let pct =
                     prev.get("volume_percent").and_then(Value::as_f64).ok_or_else(|| {
                         McpToolError::InvalidParams("previous_state missing 'volume_percent'".to_string())
@@ -801,11 +804,15 @@ impl ActionCommand for AudioCtlAction {
                     .and_then(Value::as_array)
                     .map(|arr| {
                         arr.iter()
-                            .filter_map(|v| v.as_f64().map(|n| (n as f32) / 100.0))
+                            .filter_map(|v| {
+                                #[allow(clippy::cast_possible_truncation)]
+                                v.as_f64().map(|n| (n as f32) / 100.0)
+                            })
                             .collect()
                     })
                     .unwrap_or_default();
                 let snap = if chs.is_empty() {
+                    #[allow(clippy::cast_possible_truncation)]
                     let pct = prev.get("volume_percent").and_then(Value::as_f64).unwrap_or(50.0) as f32;
                     self.backend
                         .set_volume_scalar(item_id, pct / 100.0)
@@ -818,6 +825,7 @@ impl ActionCommand for AudioCtlAction {
                 json!({ "verb": verb, "item_id": item_id, "snapshot": snap })
             }
             "/setvolumedecibel" | "/changevolumedecibel" => {
+                #[allow(clippy::cast_possible_truncation)]
                 let db = prev
                     .get("volume_db")
                     .and_then(Value::as_f64)

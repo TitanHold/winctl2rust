@@ -38,7 +38,7 @@ const MAX_CTRL_EXPORT_ITEMS_PER_CONTROL: usize = 250;
 fn is_target_wow64_32bit(hprocess: HANDLE) -> bool {
     let mut target_wow64 = BOOL(0);
     // SAFETY: `hprocess` is a valid opened process handle and `target_wow64` is a stack `BOOL` out-pointer.
-    let res = unsafe { IsWow64Process(hprocess, &mut target_wow64) };
+    let res = unsafe { IsWow64Process(hprocess, &raw mut target_wow64) };
     if res.is_err() {
         return false;
     }
@@ -48,7 +48,7 @@ fn is_target_wow64_32bit(hprocess: HANDLE) -> bool {
 fn send_msg_timeout(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<usize> {
     let mut res: usize = 0;
     // SAFETY: Bounded 250ms `SendMessageTimeoutW` with `SMTO_ABORTIFHUNG` and stack out-pointer `res`.
-    let lres = unsafe { SendMessageTimeoutW(hwnd, msg, wparam, lparam, SMTO_ABORTIFHUNG, 250, Some(&mut res)) };
+    let lres = unsafe { SendMessageTimeoutW(hwnd, msg, wparam, lparam, SMTO_ABORTIFHUNG, 250, Some(&raw mut res)) };
     if lres.0 != 0 { Some(res) } else { None }
 }
 
@@ -89,40 +89,22 @@ fn read_remote_listview_text(
             i_item: row,
             i_sub_item: col,
             psz_text,
-            cch_text_max: TEXT_CHARS as i32,
+            cch_text_max: i32::try_from(TEXT_CHARS).unwrap_or(i32::MAX),
             ..Default::default()
         };
         // SAFETY: Writes `struct_bytes` of plain-old-data `LvItemW32` into the `total_bytes` allocation at `remote`.
-        unsafe {
-            WriteProcessMemory(
-                hprocess,
-                remote,
-                (&item as *const LvItemW32).cast::<c_void>(),
-                struct_bytes,
-                None,
-            )
-            .is_ok()
-        }
+        unsafe { WriteProcessMemory(hprocess, remote, (&raw const item).cast::<c_void>(), struct_bytes, None).is_ok() }
     } else {
         let item = LVITEMW {
             mask: LVIF_TEXT,
             iItem: row,
             iSubItem: col,
             pszText: PWSTR(remote_text as *mut u16),
-            cchTextMax: TEXT_CHARS as i32,
+            cchTextMax: i32::try_from(TEXT_CHARS).unwrap_or(i32::MAX),
             ..Default::default()
         };
         // SAFETY: Writes `struct_bytes` of `LVITEMW` into the `total_bytes` allocation at `remote`.
-        unsafe {
-            WriteProcessMemory(
-                hprocess,
-                remote,
-                (&item as *const LVITEMW).cast::<c_void>(),
-                struct_bytes,
-                None,
-            )
-            .is_ok()
-        }
+        unsafe { WriteProcessMemory(hprocess, remote, (&raw const item).cast::<c_void>(), struct_bytes, None).is_ok() }
     };
     if !write_ok {
         return Ok(None);
@@ -140,7 +122,7 @@ fn read_remote_listview_text(
             LPARAM(remote as isize),
             SMTO_ABORTIFHUNG,
             250,
-            Some(&mut msg_res),
+            Some(&raw mut msg_res),
         )
     };
     if ok.0 == 0 {
@@ -208,38 +190,20 @@ fn read_remote_header_text(hprocess: HANDLE, header_hwnd: HWND, col: usize, wow6
         let item = HdItemW32 {
             mask: HDI_TEXT.0,
             psz_text,
-            cch_text_max: TEXT_CHARS as i32,
+            cch_text_max: i32::try_from(TEXT_CHARS).unwrap_or(i32::MAX),
             ..Default::default()
         };
         // SAFETY: Writes `struct_bytes` of `HdItemW32` into the allocated remote buffer at `remote`.
-        unsafe {
-            WriteProcessMemory(
-                hprocess,
-                remote,
-                (&item as *const HdItemW32).cast::<c_void>(),
-                struct_bytes,
-                None,
-            )
-            .is_ok()
-        }
+        unsafe { WriteProcessMemory(hprocess, remote, (&raw const item).cast::<c_void>(), struct_bytes, None).is_ok() }
     } else {
         let item = HDITEMW {
             mask: HDI_TEXT,
             pszText: PWSTR(remote_text as *mut u16),
-            cchTextMax: TEXT_CHARS as i32,
+            cchTextMax: i32::try_from(TEXT_CHARS).unwrap_or(i32::MAX),
             ..Default::default()
         };
         // SAFETY: Writes `struct_bytes` of `HDITEMW` into the allocated remote buffer at `remote`.
-        unsafe {
-            WriteProcessMemory(
-                hprocess,
-                remote,
-                (&item as *const HDITEMW).cast::<c_void>(),
-                struct_bytes,
-                None,
-            )
-            .is_ok()
-        }
+        unsafe { WriteProcessMemory(hprocess, remote, (&raw const item).cast::<c_void>(), struct_bytes, None).is_ok() }
     };
     if !write_ok {
         return Ok(format!("Col{col}"));
@@ -257,7 +221,7 @@ fn read_remote_header_text(hprocess: HANDLE, header_hwnd: HWND, col: usize, wow6
             LPARAM(remote as isize),
             SMTO_ABORTIFHUNG,
             250,
-            Some(&mut msg_res),
+            Some(&raw mut msg_res),
         )
     };
     if ok.0 == 0 {
@@ -336,39 +300,21 @@ fn read_remote_treeview_text(
             mask: TVIF_TEXT.0,
             h_item,
             psz_text,
-            cch_text_max: TEXT_CHARS as i32,
+            cch_text_max: i32::try_from(TEXT_CHARS).unwrap_or(i32::MAX),
             ..Default::default()
         };
         // SAFETY: Writes `struct_bytes` of `TvItemW32` into the allocated remote buffer at `remote`.
-        unsafe {
-            WriteProcessMemory(
-                hprocess,
-                remote,
-                (&item as *const TvItemW32).cast::<c_void>(),
-                struct_bytes,
-                None,
-            )
-            .is_ok()
-        }
+        unsafe { WriteProcessMemory(hprocess, remote, (&raw const item).cast::<c_void>(), struct_bytes, None).is_ok() }
     } else {
         let item = TVITEMW {
             mask: TVIF_TEXT,
             hItem: HTREEITEM(hitem),
             pszText: PWSTR(remote_text as *mut u16),
-            cchTextMax: TEXT_CHARS as i32,
+            cchTextMax: i32::try_from(TEXT_CHARS).unwrap_or(i32::MAX),
             ..Default::default()
         };
         // SAFETY: Writes `struct_bytes` of `TVITEMW` into the allocated remote buffer at `remote`.
-        unsafe {
-            WriteProcessMemory(
-                hprocess,
-                remote,
-                (&item as *const TVITEMW).cast::<c_void>(),
-                struct_bytes,
-                None,
-            )
-            .is_ok()
-        }
+        unsafe { WriteProcessMemory(hprocess, remote, (&raw const item).cast::<c_void>(), struct_bytes, None).is_ok() }
     };
     if !write_ok {
         return Ok(None);
@@ -386,7 +332,7 @@ fn read_remote_treeview_text(
             LPARAM(remote as isize),
             SMTO_ABORTIFHUNG,
             250,
-            Some(&mut msg_res),
+            Some(&raw mut msg_res),
         )
     };
     if ok.0 == 0 {
@@ -443,7 +389,7 @@ pub(super) fn export_sys_controls_impl() -> WinctlResult<Vec<CtrlExportItem>> {
             }
             let mut pid = 0u32;
             // SAFETY: `pid` is a valid stack `u32` out-pointer.
-            let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut pid)) };
             if pid == 0 || pid == self_pid {
                 // Skip self-process to prevent deadlock on SendMessageTimeoutW during GUI/test runs
                 continue;
@@ -487,15 +433,20 @@ pub(super) fn export_sys_controls_impl() -> WinctlResult<Vec<CtrlExportItem>> {
 
                 for r in 0..item_count {
                     for (c, title) in col_titles.iter().enumerate().take(col_count) {
-                        if let Ok(Some(text)) = read_remote_listview_text(hproc, hwnd, r as i32, c as i32, wow64)
-                            && !text.is_empty()
+                        if let Ok(Some(text)) = read_remote_listview_text(
+                            hproc,
+                            hwnd,
+                            i32::try_from(r).unwrap_or(i32::MAX),
+                            i32::try_from(c).unwrap_or(i32::MAX),
+                            wow64,
+                        ) && !text.is_empty()
                         {
                             out.push(CtrlExportItem {
                                 source_hwnd: hwnd_val,
                                 control_class: class_name.clone(),
                                 process_name: process_name.clone(),
-                                row_index: r as u32,
-                                col_index: c as u32,
+                                row_index: u32::try_from(r).unwrap_or(u32::MAX),
+                                col_index: u32::try_from(c).unwrap_or(u32::MAX),
                                 column_title: title.clone(),
                                 item_text: text,
                             });
@@ -586,7 +537,7 @@ pub(super) fn export_sys_controls_impl() -> WinctlResult<Vec<CtrlExportItem>> {
                                         source_hwnd: hwnd_val,
                                         control_class: class_name.clone(),
                                         process_name: process_name.clone(),
-                                        row_index: r as u32,
+                                        row_index: u32::try_from(r).unwrap_or(u32::MAX),
                                         col_index: 0,
                                         column_title: "ListBoxItem".to_string(),
                                         item_text: text,
@@ -618,7 +569,7 @@ pub(super) fn export_sys_controls_impl() -> WinctlResult<Vec<CtrlExportItem>> {
                                         source_hwnd: hwnd_val,
                                         control_class: class_name.clone(),
                                         process_name: process_name.clone(),
-                                        row_index: r as u32,
+                                        row_index: u32::try_from(r).unwrap_or(u32::MAX),
                                         col_index: 0,
                                         column_title: "ComboBoxItem".to_string(),
                                         item_text: text,

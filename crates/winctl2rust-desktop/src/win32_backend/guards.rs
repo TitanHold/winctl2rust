@@ -301,7 +301,7 @@ impl<'a> MediaBufferLockGuard<'a> {
         let mut buf_ptr: *mut u8 = null_mut();
         let mut cur_len = 0u32;
         // SAFETY: `buffer` is a valid `IMFMediaBuffer` COM interface and out-pointers point to stack locals.
-        unsafe { buffer.Lock(&mut buf_ptr, None, Some(&mut cur_len)) }
+        unsafe { buffer.Lock(&raw mut buf_ptr, None, Some(&raw mut cur_len)) }
             .map_err(|e| map_win32_err(e, "IMFMediaBuffer::Lock"))?;
         Ok((buf_ptr, cur_len, Self { buffer }))
     }
@@ -356,11 +356,16 @@ impl OwnedActivateArray {
 impl Drop for OwnedActivateArray {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
-            // SAFETY: Each element in `0..self.count` is a valid `Option<IMFActivate>` allocated in a `CoTaskMemAlloc` buffer.
-            unsafe {
-                for idx in 0..self.count as usize {
-                    std::ptr::drop_in_place(self.ptr.add(idx));
+            for idx in 0..self.count as usize {
+                // SAFETY: `self.ptr.add(idx)` points to a valid `Option<IMFActivate>` inside the `CoTaskMemAlloc` array.
+                let elem_ptr = unsafe { self.ptr.add(idx) };
+                // SAFETY: Each element is dropped once before freeing the array.
+                unsafe {
+                    std::ptr::drop_in_place(elem_ptr);
                 }
+            }
+            // SAFETY: All elements were dropped and `self.ptr` was allocated with `CoTaskMemAlloc`.
+            unsafe {
                 CoTaskMemFree(Some(self.ptr.cast::<c_void>()));
             }
         }
@@ -413,14 +418,14 @@ pub(super) fn create_ephemeral_probe_hwnd() -> Option<OwnedHwnd> {
     let hinst = unsafe { GetModuleHandleW(None) }.ok()?;
     let class_name = w!("WinctlClipboardListenerClass");
     let wc = WNDCLASSEXW {
-        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        cbSize: u32::try_from(size_of::<WNDCLASSEXW>()).unwrap_or(u32::MAX),
         lpfnWndProc: Some(clipboard_listener_wndproc),
         hInstance: hinst.into(),
         lpszClassName: class_name,
         ..Default::default()
     };
     // SAFETY: `wc` is fully initialized with valid `cbSize`, `lpfnWndProc`, `hInstance`, and static UTF-16 class name.
-    let _ = unsafe { RegisterClassExW(&wc) };
+    let _ = unsafe { RegisterClassExW(&raw const wc) };
     // SAFETY: Creates a message-only (`HWND_MESSAGE`) window using the registered class on the current module instance.
     let hwnd = unsafe {
         CreateWindowExW(

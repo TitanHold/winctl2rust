@@ -38,7 +38,7 @@ pub(super) fn u64_to_hwnd(val: u64) -> WinctlResult<HWND> {
     if val == 0 {
         return Err(WinctlError::InvalidInput("hwnd must be non-zero".to_string()));
     }
-    let hwnd = HWND(val as usize as *mut c_void);
+    let hwnd = HWND(usize::try_from(val).unwrap_or(0) as *mut c_void);
     // SAFETY: `IsWindow` safely validates any arbitrary `HWND` value without dereferencing user pointers.
     let valid = unsafe { IsWindow(Some(hwnd)) }.as_bool();
     if !valid {
@@ -82,26 +82,26 @@ pub(super) fn process_image_name(pid: u32, cache: &mut HashMap<u32, String>) -> 
     if let Some(cached) = cache.get(&pid) {
         return cached.clone();
     }
-    // SAFETY: `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION` opens a read-only handle wrapped in `OwnedHandle`,
-    // and `QueryFullProcessImageNameW` writes at most `size` UTF-16 units into `buf`.
-    let name = unsafe {
-        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-            Ok(h) => {
-                let _guard = OwnedHandle(h);
-                let mut buf = [0u16; MAX_PATH as usize];
-                let mut size = buf.len() as u32;
-                if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut size).is_ok() {
-                    let full = String::from_utf16_lossy(&buf[..size as usize]);
-                    Path::new(&full)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or(full)
-                } else {
-                    String::new()
-                }
+    // SAFETY: `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION` opens a read-only handle wrapped in `OwnedHandle`.
+    let name = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(h) => {
+            let _guard = OwnedHandle(h);
+            let mut buf = [0u16; MAX_PATH as usize];
+            let mut size = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+            // SAFETY: `h` is a live process handle and `buf` has capacity `size` UTF-16 units.
+            if unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &raw mut size) }
+                .is_ok()
+            {
+                let full = String::from_utf16_lossy(&buf[..size as usize]);
+                Path::new(&full)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or(full)
+            } else {
+                String::new()
             }
-            Err(_) => String::new(),
         }
+        Err(_) => String::new(),
     };
     cache.insert(pid, name.clone());
     name
@@ -120,7 +120,7 @@ pub(super) fn enum_top_level_hwnds() -> WinctlResult<Vec<HWND>> {
     // SAFETY: Resets thread-local Win32 last-error code prior to `EnumWindows`.
     unsafe { SetLastError(ERROR_SUCCESS) };
     // SAFETY: `callback` only accesses `hwnds` synchronously before `EnumWindows` returns.
-    let enum_res = unsafe { EnumWindows(Some(callback), LPARAM((&mut hwnds as *mut Vec<HWND>) as isize)) };
+    let enum_res = unsafe { EnumWindows(Some(callback), LPARAM((&raw mut hwnds) as isize)) };
     if enum_res.is_err() || hwnds.is_empty() {
         let mut seen: HashSet<usize> = hwnds.iter().map(|h| h.0 as usize).collect();
         let mut prev: Option<HWND> = None;
@@ -180,13 +180,7 @@ pub(super) fn enum_child_hwnds_bounded(parent: HWND, limit: usize) -> Vec<HWND> 
     }
     let mut state = ChildEnumState { out: Vec::new(), limit };
     // SAFETY: `state` outlives the synchronous `EnumChildWindows` call and is only borrowed inside `callback`.
-    let _ = unsafe {
-        EnumChildWindows(
-            Some(parent),
-            Some(callback),
-            LPARAM((&mut state as *mut ChildEnumState) as isize),
-        )
-    };
+    let _ = unsafe { EnumChildWindows(Some(parent), Some(callback), LPARAM((&raw mut state) as isize)) };
     state.out
 }
 
@@ -201,7 +195,7 @@ pub(super) fn query_window_opacity(hwnd: HWND, ex_style: u64) -> u8 {
     let mut alpha = 255u8;
     let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
     // SAFETY: `alpha` and `flags` are valid stack out-pointers for `GetLayeredWindowAttributes`.
-    let res = unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)) };
+    let res = unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&raw mut alpha), Some(&raw mut flags)) };
     if res.is_ok() && (flags.0 & LWA_ALPHA.0) != 0 {
         alpha
     } else {
@@ -212,7 +206,7 @@ pub(super) fn query_window_opacity(hwnd: HWND, ex_style: u64) -> u8 {
 fn collect_window_prop_info(hwnd: HWND, proc_cache: &mut HashMap<u32, String>) -> WindowPropInfo {
     let mut pid = 0u32;
     // SAFETY: `pid` is a valid stack `u32` out-pointer for `GetWindowThreadProcessId`.
-    let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut pid)) };
     let process_name = process_image_name(pid, proc_cache);
     let title = read_window_text(hwnd);
     let class_name = read_class_name(hwnd);
@@ -229,7 +223,7 @@ fn collect_window_prop_info(hwnd: HWND, proc_cache: &mut HashMap<u32, String>) -
     let parent_hwnd = hwnd_to_u64(unsafe { GetAncestor(hwnd, GA_PARENT) });
     let mut rect = RECT::default();
     // SAFETY: `rect` is a valid writable `RECT` out-pointer.
-    let _ = unsafe { GetWindowRect(hwnd, &mut rect) };
+    let _ = unsafe { GetWindowRect(hwnd, &raw mut rect) };
     let opacity = query_window_opacity(hwnd, ex_style);
 
     WindowPropInfo {
@@ -282,9 +276,9 @@ where
     }
 
     let base = base_depth.unwrap_or(0);
-    let len = chain.len() as u32;
+    let len = u32::try_from(chain.len()).unwrap_or(u32::MAX);
     for (idx, hwnd_id) in chain.iter().enumerate() {
-        let depth = base + (len - idx as u32);
+        let depth = base + (len - u32::try_from(idx).unwrap_or(u32::MAX));
         depth_cache.insert(*hwnd_id, depth);
     }
     depth_cache[&child_id]
@@ -458,7 +452,7 @@ pub(super) fn list_top_windows_impl() -> WinctlResult<Vec<TopWindowInfo>> {
     for hwnd in hwnds {
         let mut pid = 0u32;
         // SAFETY: `pid` is a valid stack `u32` out-pointer for `GetWindowThreadProcessId`.
-        let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut pid)) };
         let process_name = process_image_name(pid, &mut proc_cache);
         let title = read_window_text(hwnd);
         let class_name = read_class_name(hwnd);
@@ -466,11 +460,11 @@ pub(super) fn list_top_windows_impl() -> WinctlResult<Vec<TopWindowInfo>> {
         let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
 
         let mut placement = WINDOWPLACEMENT {
-            length: size_of::<WINDOWPLACEMENT>() as u32,
+            length: u32::try_from(size_of::<WINDOWPLACEMENT>()).unwrap_or(u32::MAX),
             ..Default::default()
         };
         // SAFETY: `placement` has `length` initialized to `size_of::<WINDOWPLACEMENT>()` and is writable.
-        let _ = unsafe { GetWindowPlacement(hwnd, &mut placement) };
+        let _ = unsafe { GetWindowPlacement(hwnd, &raw mut placement) };
         let minimized = placement.showCmd == (SW_MINIMIZE.0 as u32) || placement.showCmd == 2 || placement.showCmd == 6;
         let maximized = placement.showCmd == (SW_MAXIMIZE.0 as u32);
         let state = if !visible {
@@ -486,7 +480,7 @@ pub(super) fn list_top_windows_impl() -> WinctlResult<Vec<TopWindowInfo>> {
 
         let mut rect = RECT::default();
         // SAFETY: `rect` is a valid stack `RECT` out-pointer.
-        let _ = unsafe { GetWindowRect(hwnd, &mut rect) };
+        let _ = unsafe { GetWindowRect(hwnd, &raw mut rect) };
 
         out.push(TopWindowInfo {
             hwnd: hwnd_to_u64(hwnd),
@@ -538,9 +532,12 @@ pub(super) fn control_top_window_impl(hwnd_val: u64, op: &WindowListerOp) -> Win
             "close"
         }
         WindowListerOp::Focus => {
-            // SAFETY: Restores and requests foreground focus for validated `hwnd`.
+            // SAFETY: Restores validated `hwnd`.
             unsafe {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            // SAFETY: Requests foreground focus for validated `hwnd`.
+            unsafe {
                 let _ = SetForegroundWindow(hwnd);
             }
             "focus"
@@ -581,10 +578,10 @@ pub(super) fn list_window_tree_impl() -> WinctlResult<Vec<TreeWindowNode>> {
         depth_cache.insert(top_id, 0);
         let mut pid = 0u32;
         // SAFETY: `pid` is a valid stack `u32` out-pointer.
-        let _ = unsafe { GetWindowThreadProcessId(top, Some(&mut pid)) };
+        let _ = unsafe { GetWindowThreadProcessId(top, Some(&raw mut pid)) };
         let mut rect = RECT::default();
         // SAFETY: `rect` is a valid stack `RECT` out-pointer.
-        let _ = unsafe { GetWindowRect(top, &mut rect) };
+        let _ = unsafe { GetWindowRect(top, &raw mut rect) };
         // SAFETY: Read-only control ID, visibility, and enabled queries on `top`.
         let control_id = unsafe { GetDlgCtrlID(top) }.max(0) as u32;
         // SAFETY: Read-only visibility query on `top`.
@@ -629,15 +626,17 @@ pub(super) fn list_window_tree_impl() -> WinctlResult<Vec<TreeWindowNode>> {
                     parent_hwnd
                 } else {
                     // SAFETY: `GetAncestor` safely returns null if the intermediate `HWND` is no longer valid.
-                    hwnd_to_u64(unsafe { GetAncestor(HWND(id as usize as *mut c_void), GA_PARENT) })
+                    hwnd_to_u64(unsafe {
+                        GetAncestor(HWND(usize::try_from(id).unwrap_or(0) as *mut c_void), GA_PARENT)
+                    })
                 }
             });
             let mut cpid = 0u32;
             // SAFETY: `cpid` is a valid stack `u32` out-pointer.
-            let _ = unsafe { GetWindowThreadProcessId(child, Some(&mut cpid)) };
+            let _ = unsafe { GetWindowThreadProcessId(child, Some(&raw mut cpid)) };
             let mut crect = RECT::default();
             // SAFETY: `crect` is a valid stack `RECT` out-pointer.
-            let _ = unsafe { GetWindowRect(child, &mut crect) };
+            let _ = unsafe { GetWindowRect(child, &raw mut crect) };
             // SAFETY: Read-only control ID query on `child`.
             let child_ctrl_id = unsafe { GetDlgCtrlID(child) }.max(0) as u32;
             // SAFETY: Read-only visibility query on `child`.
@@ -682,7 +681,7 @@ pub(super) fn control_tree_window_impl(hwnd_val: u64, op: &TreeControlOp) -> Win
             }
             let mut rect = RECT::default();
             // SAFETY: `rect` is a valid writable `RECT` out-pointer for validated `hwnd`.
-            unsafe { GetWindowRect(hwnd, &mut rect) }.map_err(|e| map_win32_err(e, "GetWindowRect"))?;
+            unsafe { GetWindowRect(hwnd, &raw mut rect) }.map_err(|e| map_win32_err(e, "GetWindowRect"))?;
             // SAFETY: Moves/resizes validated `hwnd` to positive dimensions while preserving top-left position.
             unsafe { MoveWindow(hwnd, rect.left, rect.top, *width, *height, true) }
                 .map_err(|e| map_win32_err(e, "MoveWindow"))?;
@@ -691,7 +690,7 @@ pub(super) fn control_tree_window_impl(hwnd_val: u64, op: &TreeControlOp) -> Win
         TreeControlOp::Move { x, y } => {
             let mut rect = RECT::default();
             // SAFETY: `rect` is a valid writable `RECT` out-pointer for validated `hwnd`.
-            unsafe { GetWindowRect(hwnd, &mut rect) }.map_err(|e| map_win32_err(e, "GetWindowRect"))?;
+            unsafe { GetWindowRect(hwnd, &raw mut rect) }.map_err(|e| map_win32_err(e, "GetWindowRect"))?;
             let w = rect.right.saturating_sub(rect.left).max(1);
             let h = rect.bottom.saturating_sub(rect.top).max(1);
             // SAFETY: Moves validated `hwnd` while preserving current width and height.

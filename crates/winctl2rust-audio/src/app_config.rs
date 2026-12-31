@@ -489,7 +489,7 @@ pub fn encode_serialized_prop_storage(storages: &[SerializedPropertyStorage]) ->
                 }
                 PropertyKeyId::Name(name) => {
                     let units: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-                    let name_bytes = (units.len() * 2) as u32;
+                    let name_bytes = u32::try_from(units.len() * 2).unwrap_or(u32::MAX);
                     val_buf.extend_from_slice(&name_bytes.to_le_bytes());
                     val_buf.push(0); // reserved
                     for u in units {
@@ -512,17 +512,17 @@ pub fn encode_serialized_prop_storage(storages: &[SerializedPropertyStorage]) ->
                 }
                 SerializedPropertyValue::Lpwstr(s) => {
                     let units: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
-                    val_buf.extend_from_slice(&(units.len() as u32).to_le_bytes());
+                    val_buf.extend_from_slice(&u32::try_from(units.len()).unwrap_or(u32::MAX).to_le_bytes());
                     for u in units {
                         val_buf.extend_from_slice(&u.to_le_bytes());
                     }
                 }
                 SerializedPropertyValue::Blob(b) => {
-                    val_buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                    val_buf.extend_from_slice(&u32::try_from(b.len()).unwrap_or(u32::MAX).to_le_bytes());
                     val_buf.extend_from_slice(b);
                 }
                 SerializedPropertyValue::R4List(list) => {
-                    val_buf.extend_from_slice(&(list.len() as u32).to_le_bytes());
+                    val_buf.extend_from_slice(&u32::try_from(list.len()).unwrap_or(u32::MAX).to_le_bytes());
                     for f in list {
                         val_buf.extend_from_slice(&f.to_le_bytes());
                     }
@@ -532,7 +532,7 @@ pub fn encode_serialized_prop_storage(storages: &[SerializedPropertyStorage]) ->
             while val_buf.len() % 4 != 0 {
                 val_buf.push(0);
             }
-            let val_size = val_buf.len() as u32;
+            let val_size = u32::try_from(val_buf.len()).unwrap_or(u32::MAX);
             val_buf[0..4].copy_from_slice(&val_size.to_le_bytes());
             block.extend_from_slice(&val_buf);
         }
@@ -541,7 +541,7 @@ pub fn encode_serialized_prop_storage(storages: &[SerializedPropertyStorage]) ->
         while block.len() % 4 != 0 {
             block.push(0);
         }
-        let storage_size = block.len() as u32;
+        let storage_size = u32::try_from(block.len()).unwrap_or(u32::MAX);
         block[0..4].copy_from_slice(&storage_size.to_le_bytes());
         out.extend_from_slice(&block);
     }

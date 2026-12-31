@@ -470,6 +470,7 @@ impl ActionCommand for WheelAction {
             if !current_items.iter().any(|i| i.item_id == id) {
                 continue;
             }
+            #[allow(clippy::cast_possible_truncation)]
             let prev_pct = ep.get("volume_percent").and_then(Value::as_f64).ok_or_else(|| {
                 McpToolError::InvalidParams("endpoints_before entry missing 'volume_percent'".to_string())
             })? as f32;

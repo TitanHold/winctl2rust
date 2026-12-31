@@ -66,22 +66,19 @@ pub(super) fn list_webcam_devices_impl() -> WinctlResult<Vec<WebcamDeviceInfo>> 
 
     let mut attrs: Option<IMFAttributes> = None;
     // SAFETY: `attrs` is a valid stack out-pointer to receive a newly created `IMFAttributes` COM interface.
-    unsafe { MFCreateAttributes(&mut attrs, 1) }.map_err(|e| map_win32_err(e, "MFCreateAttributes"))?;
+    unsafe { MFCreateAttributes(&raw mut attrs, 1) }.map_err(|e| map_win32_err(e, "MFCreateAttributes"))?;
     let attrs =
         attrs.ok_or_else(|| WinctlError::HardwareUnavailable("MFCreateAttributes returned null".to_string()))?;
-    // SAFETY: `attrs` is a valid `IMFAttributes` interface and GUID pointers reference static constants.
-    unsafe {
-        attrs.SetGUID(
-            &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-            &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
-        )
-    }
-    .map_err(|e| map_win32_err(e, "SetGUID(VIDCAP)"))?;
+    let src_type_key = MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE;
+    let vidcap_guid = MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID;
+    // SAFETY: `attrs` is a valid `IMFAttributes` interface and GUID pointers reference local copies.
+    unsafe { attrs.SetGUID(&raw const src_type_key, &raw const vidcap_guid) }
+        .map_err(|e| map_win32_err(e, "SetGUID(VIDCAP)"))?;
 
     let mut ptr: *mut Option<IMFActivate> = null_mut();
     let mut count = 0u32;
     // SAFETY: `attrs` specifies video capture enumeration; `ptr` and `count` are stack out-pointers freed by `OwnedActivateArray`.
-    unsafe { MFEnumDeviceSources(&attrs, &mut ptr, &mut count) }
+    unsafe { MFEnumDeviceSources(&attrs, &raw mut ptr, &raw mut count) }
         .map_err(|e| map_win32_err(e, "MFEnumDeviceSources"))?;
     let activates = OwnedActivateArray { ptr, count };
 
@@ -97,7 +94,7 @@ pub(super) fn list_webcam_devices_impl() -> WinctlResult<Vec<WebcamDeviceInfo>> 
             probe_webcam_native_mode(act).unwrap_or_else(|| ("unknown".to_string(), "unknown".to_string()));
 
         out.push(WebcamDeviceInfo {
-            device_index: idx as u32,
+            device_index: u32::try_from(idx).unwrap_or(u32::MAX),
             friendly_name,
             symbolic_link,
             resolution,
@@ -114,22 +111,19 @@ pub(super) fn capture_webcam_frame_impl(device_index: u32) -> WinctlResult<RawVi
 
     let mut attrs: Option<IMFAttributes> = None;
     // SAFETY: `attrs` is a valid stack out-pointer to receive a newly created `IMFAttributes` COM interface.
-    unsafe { MFCreateAttributes(&mut attrs, 1) }.map_err(|e| map_win32_err(e, "MFCreateAttributes"))?;
+    unsafe { MFCreateAttributes(&raw mut attrs, 1) }.map_err(|e| map_win32_err(e, "MFCreateAttributes"))?;
     let attrs =
         attrs.ok_or_else(|| WinctlError::HardwareUnavailable("MFCreateAttributes returned null".to_string()))?;
-    // SAFETY: `attrs` is a valid `IMFAttributes` interface and GUID pointers reference static constants.
-    unsafe {
-        attrs.SetGUID(
-            &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-            &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
-        )
-    }
-    .map_err(|e| map_win32_err(e, "SetGUID(VIDCAP)"))?;
+    let src_type_key = MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE;
+    let vidcap_guid = MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID;
+    // SAFETY: `attrs` is a valid `IMFAttributes` interface and GUID pointers reference local copies.
+    unsafe { attrs.SetGUID(&raw const src_type_key, &raw const vidcap_guid) }
+        .map_err(|e| map_win32_err(e, "SetGUID(VIDCAP)"))?;
 
     let mut ptr: *mut Option<IMFActivate> = null_mut();
     let mut count = 0u32;
     // SAFETY: `attrs` specifies video capture enumeration; `ptr` and `count` are stack out-pointers freed by `OwnedActivateArray`.
-    unsafe { MFEnumDeviceSources(&attrs, &mut ptr, &mut count) }
+    unsafe { MFEnumDeviceSources(&attrs, &raw mut ptr, &raw mut count) }
         .map_err(|e| map_win32_err(e, "MFEnumDeviceSources"))?;
     let activates = OwnedActivateArray { ptr, count };
 
@@ -163,10 +157,20 @@ pub(super) fn capture_webcam_frame_impl(device_index: u32) -> WinctlResult<RawVi
     // Request RGB24 output when supported; fall back to current native subtype.
     // SAFETY: `MFCreateMediaType` allocates an empty `IMFMediaType` COM object.
     if let Ok(req_type) = unsafe { MFCreateMediaType() } {
-        // SAFETY: Sets major type and RGB24 subtype GUIDs on `req_type` and requests negotiation on `reader`.
+        let major_key = MF_MT_MAJOR_TYPE;
+        let video_guid = MFMediaType_Video;
+        let sub_key = MF_MT_SUBTYPE;
+        let rgb24_guid = MFVideoFormat_RGB24;
+        // SAFETY: Sets major type GUID on `req_type`.
         unsafe {
-            let _ = req_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
-            let _ = req_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB24);
+            let _ = req_type.SetGUID(&raw const major_key, &raw const video_guid);
+        }
+        // SAFETY: Sets RGB24 subtype GUID on `req_type`.
+        unsafe {
+            let _ = req_type.SetGUID(&raw const sub_key, &raw const rgb24_guid);
+        }
+        // SAFETY: Requests RGB24 media type negotiation on `reader`.
+        unsafe {
             let _ = reader.SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, None, &req_type);
         }
     }
@@ -209,9 +213,9 @@ pub(super) fn capture_webcam_frame_impl(device_index: u32) -> WinctlResult<RawVi
                 MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
                 0,
                 None,
-                Some(&mut flags),
+                Some(&raw mut flags),
                 None,
-                Some(&mut maybe_sample),
+                Some(&raw mut maybe_sample),
             )
         }
         .map_err(|e| map_win32_err(e, "IMFSourceReader::ReadSample"))?;
@@ -249,7 +253,7 @@ fn get_allocated_mf_string(attrs: &IMFActivate, key: &GUID) -> Option<String> {
     let mut pwstr = PWSTR::null();
     let mut len = 0u32;
     // SAFETY: `pwstr` and `len` are stack out-pointers; allocated buffer is immediately wrapped in `OwnedCoTaskPwstr`.
-    let ok = unsafe { attrs.GetAllocatedString(key, &mut pwstr, &mut len) }.is_ok();
+    let ok = unsafe { attrs.GetAllocatedString(key, &raw mut pwstr, &raw mut len) }.is_ok();
     if ok {
         let guard = OwnedCoTaskPwstr(pwstr);
         let s = guard.to_string_lossy();
@@ -323,9 +327,9 @@ pub(super) fn enumerate_gdi_font_families() -> BTreeSet<String> {
         unsafe {
             let _ = EnumFontFamiliesExW(
                 hdc,
-                &lf,
+                &raw const lf,
                 Some(font_enum_cb),
-                LPARAM((&mut gdi_families as *mut BTreeSet<String>) as isize),
+                LPARAM((&raw mut gdi_families) as isize),
                 0,
             );
         }
@@ -380,7 +384,7 @@ fn scan_fonts_registry_hive(
     let mut hkey = HKEY::default();
     let subkey = HSTRING::from(FONTS_REG_KEY);
     // SAFETY: Opens `FONTS_REG_KEY` with read-only `KEY_READ` rights into stack `hkey`, closed by `OwnedHKey`.
-    let status = unsafe { RegOpenKeyExW(hive, &subkey, None, KEY_READ, &mut hkey) };
+    let status = unsafe { RegOpenKeyExW(hive, &subkey, None, KEY_READ, &raw mut hkey) };
     if status != ERROR_SUCCESS {
         if ignore_missing && (status == ERROR_FILE_NOT_FOUND || status == ERROR_NOT_FOUND) {
             return Ok(());
@@ -393,10 +397,10 @@ fn scan_fonts_registry_hive(
     let mut idx = 0u32;
     loop {
         let mut name_buf = [0u16; 512];
-        let mut name_len = name_buf.len() as u32;
+        let mut name_len = u32::try_from(name_buf.len()).unwrap_or(u32::MAX);
         let mut val_type = 0u32;
         let mut data_buf = [0u8; 1024];
-        let mut data_len = data_buf.len() as u32;
+        let mut data_len = u32::try_from(data_buf.len()).unwrap_or(u32::MAX);
 
         // SAFETY: `hkey` is open and `name_buf`/`data_buf` capacities match `name_len` (UTF-16 units) and `data_len` (bytes).
         let rc = unsafe {
@@ -404,11 +408,11 @@ fn scan_fonts_registry_hive(
                 hkey,
                 idx,
                 Some(PWSTR(name_buf.as_mut_ptr())),
-                &mut name_len,
+                &raw mut name_len,
                 None,
-                Some(&mut val_type),
+                Some(&raw mut val_type),
                 Some(data_buf.as_mut_ptr()),
-                Some(&mut data_len),
+                Some(&raw mut data_len),
             )
         };
         if rc == ERROR_NO_MORE_ITEMS {

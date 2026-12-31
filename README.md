@@ -170,7 +170,7 @@ Browse the full [`winctl2rust` Project Wiki](https://github.com/TitanHold/winctl
 - [Reports & Forensic Exports](https://github.com/TitanHold/winctl2rust/wiki/Reports-and-Forensic-Exports)
 - [Validation Rules & Status Codes](https://github.com/TitanHold/winctl2rust/wiki/Validation-Rules-and-Status-Codes)
 - [Building, Testing & CI/CD](https://github.com/TitanHold/winctl2rust/wiki/Building-Testing-and-CI-CD)
-- [Security & Stability](https://github.com/TitanHold/winctl2rust/wiki/Security-and-Stability)
+- [Security & Stability / Standards & Hardening](https://github.com/TitanHold/winctl2rust/wiki/Security-and-Stability) (aligned with [`guap-kit/docs/RUST_HARDENING_STANDARDS.md`](https://github.com/TitanHold/guap-kit/blob/main/docs/RUST_HARDENING_STANDARDS.md): `#![forbid(unsafe_code)]`, `[workspace.lints]`, `nextest`/Miri, and `cargo deny`)
 
 ## License
 

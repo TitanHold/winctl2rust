@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::fs;
 
 use guap_export::{ExportFormat, compute_merkle_root_sha256, compute_merkle_root_sha512};

@@ -250,9 +250,9 @@ pub fn synthetic_video_frame_rgb24(width: u32, height: u32) -> RawVideoFrame {
     let mut data = Vec::with_capacity((width * height * 3) as usize);
     for y in 0..height {
         for x in 0..width {
-            data.push(((x * 40) % 256) as u8);
-            data.push(((y * 80) % 256) as u8);
-            data.push((((x + y) * 30) % 256) as u8);
+            data.push(u8::try_from((x * 40) % 256).unwrap_or(0));
+            data.push(u8::try_from((y * 80) % 256).unwrap_or(0));
+            data.push(u8::try_from(((x + y) * 30) % 256).unwrap_or(0));
         }
     }
     RawVideoFrame {
@@ -316,13 +316,13 @@ fn encode_utf16le_bytes(s: &str) -> Vec<u8> {
 fn push_string_data(buf: &mut Vec<u8>, s: &str, unicode: bool) {
     if unicode {
         let units: Vec<u16> = s.encode_utf16().collect();
-        buf.extend_from_slice(&(units.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&u16::try_from(units.len()).unwrap_or(u16::MAX).to_le_bytes());
         for u in units {
             buf.extend_from_slice(&u.to_le_bytes());
         }
     } else {
         let bytes = s.as_bytes();
-        buf.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&u16::try_from(bytes.len()).unwrap_or(u16::MAX).to_le_bytes());
         buf.extend_from_slice(bytes);
     }
 }
@@ -397,9 +397,9 @@ pub fn build_synthetic_lnk(spec: &SyntheticLnkSpec<'_>) -> Vec<u8> {
         let header_size = 0x1Cu32;
         let vol_offset = 0x1Cu32;
         let vol_table = [16u32.to_le_bytes().as_slice(), &[0u8; 12]].concat();
-        let local_base_off = vol_offset + vol_table.len() as u32;
-        let suffix_off = local_base_off + base_bytes.len() as u32;
-        let total_size = suffix_off + suffix_bytes.len() as u32;
+        let local_base_off = vol_offset + u32::try_from(vol_table.len()).unwrap_or(u32::MAX);
+        let suffix_off = local_base_off + u32::try_from(base_bytes.len()).unwrap_or(u32::MAX);
+        let total_size = suffix_off + u32::try_from(suffix_bytes.len()).unwrap_or(u32::MAX);
 
         out.extend_from_slice(&total_size.to_le_bytes());
         out.extend_from_slice(&header_size.to_le_bytes());
@@ -433,13 +433,13 @@ pub fn build_synthetic_name_table_format0(records: &[(u16, u16, u16, u16, Vec<u8
     let storage_offset = 6 + records.len() * 12;
     let mut table = Vec::new();
     table.extend_from_slice(&0u16.to_be_bytes()); // format 0
-    table.extend_from_slice(&(records.len() as u16).to_be_bytes());
-    table.extend_from_slice(&(storage_offset as u16).to_be_bytes());
+    table.extend_from_slice(&u16::try_from(records.len()).unwrap_or(u16::MAX).to_be_bytes());
+    table.extend_from_slice(&u16::try_from(storage_offset).unwrap_or(u16::MAX).to_be_bytes());
 
     let mut string_blob = Vec::new();
     for (plat, enc, lang, name_id, raw_str) in records {
-        let off = string_blob.len() as u16;
-        let len = raw_str.len() as u16;
+        let off = u16::try_from(string_blob.len()).unwrap_or(u16::MAX);
+        let len = u16::try_from(raw_str.len()).unwrap_or(u16::MAX);
         string_blob.extend_from_slice(raw_str);
         table.extend_from_slice(&plat.to_be_bytes());
         table.extend_from_slice(&enc.to_be_bytes());
@@ -456,13 +456,13 @@ pub fn build_synthetic_name_table_format1(records: &[(u16, u16, u16, u16, Vec<u8
     let storage_offset = 6 + records.len() * 12 + 2 + lang_tags.len() * 4;
     let mut table = Vec::new();
     table.extend_from_slice(&1u16.to_be_bytes()); // format 1
-    table.extend_from_slice(&(records.len() as u16).to_be_bytes());
-    table.extend_from_slice(&(storage_offset as u16).to_be_bytes());
+    table.extend_from_slice(&u16::try_from(records.len()).unwrap_or(u16::MAX).to_be_bytes());
+    table.extend_from_slice(&u16::try_from(storage_offset).unwrap_or(u16::MAX).to_be_bytes());
 
     let mut string_blob = Vec::new();
     for (plat, enc, lang, name_id, raw_str) in records {
-        let off = string_blob.len() as u16;
-        let len = raw_str.len() as u16;
+        let off = u16::try_from(string_blob.len()).unwrap_or(u16::MAX);
+        let len = u16::try_from(raw_str.len()).unwrap_or(u16::MAX);
         string_blob.extend_from_slice(raw_str);
         table.extend_from_slice(&plat.to_be_bytes());
         table.extend_from_slice(&enc.to_be_bytes());
@@ -471,11 +471,11 @@ pub fn build_synthetic_name_table_format1(records: &[(u16, u16, u16, u16, Vec<u8
         table.extend_from_slice(&len.to_be_bytes());
         table.extend_from_slice(&off.to_be_bytes());
     }
-    table.extend_from_slice(&(lang_tags.len() as u16).to_be_bytes());
+    table.extend_from_slice(&u16::try_from(lang_tags.len()).unwrap_or(u16::MAX).to_be_bytes());
     for tag in lang_tags {
         let encoded: Vec<u8> = tag.encode_utf16().flat_map(u16::to_be_bytes).collect();
-        let off = string_blob.len() as u16;
-        let len = encoded.len() as u16;
+        let off = u16::try_from(string_blob.len()).unwrap_or(u16::MAX);
+        let len = u16::try_from(encoded.len()).unwrap_or(u16::MAX);
         string_blob.extend_from_slice(&encoded);
         table.extend_from_slice(&len.to_be_bytes());
         table.extend_from_slice(&off.to_be_bytes());
@@ -513,18 +513,19 @@ pub fn build_synthetic_sfnt(magic: [u8; 4], mut tables: Vec<([u8; 4], Vec<u8>)>)
     let mut out = vec![0u8; header_len];
 
     out[0..4].copy_from_slice(&magic);
-    out[4..6].copy_from_slice(&(num_tables as u16).to_be_bytes());
+    out[4..6].copy_from_slice(&u16::try_from(num_tables).unwrap_or(u16::MAX).to_be_bytes());
     // searchRange/entrySelector/rangeShift (nominal values)
-    let entry_selector = (num_tables as u16).ilog2() as u16;
+    let num_tables_u16 = u16::try_from(num_tables).unwrap_or(u16::MAX);
+    let entry_selector = u16::try_from(num_tables_u16.ilog2()).unwrap_or(0);
     let search_range = (1u16 << entry_selector) * 16;
-    let range_shift = (num_tables as u16) * 16 - search_range;
+    let range_shift = num_tables_u16 * 16 - search_range;
     out[6..8].copy_from_slice(&search_range.to_be_bytes());
     out[8..10].copy_from_slice(&entry_selector.to_be_bytes());
     out[10..12].copy_from_slice(&range_shift.to_be_bytes());
 
     for (idx, (tag, data)) in tables.into_iter().enumerate() {
-        let offset = out.len() as u32;
-        let length = data.len() as u32;
+        let offset = u32::try_from(out.len()).unwrap_or(u32::MAX);
+        let length = u32::try_from(data.len()).unwrap_or(u32::MAX);
         let checksum = calc_sfnt_checksum(&data, &tag == b"head");
         let rec_off = 12 + idx * 16;
         out[rec_off..rec_off + 4].copy_from_slice(&tag);
@@ -547,7 +548,7 @@ pub fn build_synthetic_ttcf(faces: Vec<SyntheticTtcfFaceSpec>) -> Vec<u8> {
     let mut face_headers_end = dir_header_end;
     let mut face_offsets = Vec::with_capacity(num_fonts);
     for (tables, _) in &faces {
-        face_offsets.push(face_headers_end as u32);
+        face_offsets.push(u32::try_from(face_headers_end).unwrap_or(u32::MAX));
         face_headers_end += 12 + tables.len() * 16;
     }
 
@@ -555,7 +556,7 @@ pub fn build_synthetic_ttcf(faces: Vec<SyntheticTtcfFaceSpec>) -> Vec<u8> {
     out[0..4].copy_from_slice(b"ttcf");
     out[4..6].copy_from_slice(&1u16.to_be_bytes());
     out[6..8].copy_from_slice(&0u16.to_be_bytes());
-    out[8..12].copy_from_slice(&(num_fonts as u32).to_be_bytes());
+    out[8..12].copy_from_slice(&u32::try_from(num_fonts).unwrap_or(u32::MAX).to_be_bytes());
     for (i, off) in face_offsets.iter().enumerate() {
         out[12 + i * 4..16 + i * 4].copy_from_slice(&off.to_be_bytes());
     }
@@ -564,11 +565,11 @@ pub fn build_synthetic_ttcf(faces: Vec<SyntheticTtcfFaceSpec>) -> Vec<u8> {
         tables.sort_by_key(|(tag, _)| *tag);
         let sfnt_off = face_offsets[face_idx] as usize;
         out[sfnt_off..sfnt_off + 4].copy_from_slice(&magic);
-        out[sfnt_off + 4..sfnt_off + 6].copy_from_slice(&(tables.len() as u16).to_be_bytes());
+        out[sfnt_off + 4..sfnt_off + 6].copy_from_slice(&u16::try_from(tables.len()).unwrap_or(u16::MAX).to_be_bytes());
 
         for (t_idx, (tag, data)) in tables.into_iter().enumerate() {
-            let offset = out.len() as u32;
-            let length = data.len() as u32;
+            let offset = u32::try_from(out.len()).unwrap_or(u32::MAX);
+            let length = u32::try_from(data.len()).unwrap_or(u32::MAX);
             let checksum = calc_sfnt_checksum(&data, &tag == b"head");
             let rec_off = sfnt_off + 12 + t_idx * 16;
             out[rec_off..rec_off + 4].copy_from_slice(&tag);
