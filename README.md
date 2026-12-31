@@ -4,8 +4,8 @@ Part of the **GUAP** Ecosystem (`guap.ca`) • [**Project Hub & Web Documentatio
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Rust: 2024](https://img.shields.io/badge/Rust-2024%20(1.92%2B)-orange.svg)](Cargo.toml)
-[![Workspace: 10 Crates](https://img.shields.io/badge/Workspace-10%20Crates-emerald.svg)](Cargo.toml)
-[![GUI: WinSafe Win32 + Iced 0.14](https://img.shields.io/badge/GUI-WinSafe%20Win32%20%2B%20Iced%200.14-cyan.svg)](crates/winctl2rust-win32)
+[![Workspace: 9 Crates](https://img.shields.io/badge/Workspace-9%20Crates-emerald.svg)](Cargo.toml)
+[![GUI: Iced 0.14 (tiny-skia)](https://img.shields.io/badge/GUI-Iced%200.14%20(tiny--skia)-cyan.svg)](crates/winctl2rust-iced)
 [![MCP: stdio JSON-RPC](https://img.shields.io/badge/MCP-stdio%20JSON--RPC%202.0-purple.svg)](crates/winctl2rust-mcp)
 
 > [!WARNING]
@@ -20,16 +20,15 @@ Ready-to-submit **WinGet** & **Linux Homebrew** manifests live in [`packaging/`]
 
 - **Initial v1 Alpha Release (`2026.12.20-adc8`)**: [WinCtl2Rust v1 Alpha (2026.12.20-adc8)](https://github.com/TitanHold/winctl2rust/releases/tag/2026.12.20-adc8) *(Windows `x86_64` static CRT + Linux `x86_64`; clean-OS Windows Sandbox verified in `gate-20261215092540`)*.
 
-| Native Win32 (`winctl2rust-win32.exe`) | Cross-Platform Iced 0.14 (`winctl2rust-iced`) |
-| :---: | :---: |
-| ![winctl2rust Win32 GUI](docs/screenshots/winctl2rust-win32.png) | ![winctl2rust Iced GUI](docs/screenshots/winctl2rust-iced.png) |
+| Cross-Platform Iced 0.14 (`winctl2rust-iced`) |
+| :---: |
+| ![winctl2rust Iced GUI](docs/screenshots/winctl2rust-iced.png) |
 <!-- GUAP-ALPHA-END -->
 
 **`winctl2rust`** is a 100% pure-Rust suite of 22 non-hooking Windows control, CoreAudio, DDC/CI & VESA EDID display, and desktop inspection utilities on top of [`guap-kit`](https://github.com/TitanHold/guap-kit):
-1. **`winctl2rust-win32`** (**WinSafe `0.0.29`**) — Native zero-GPU Win32 virtual list console (`LVS_OWNERDATA`, ComCtl v6, Per-Monitor DPI v2).
-2. **`winctl2rust-iced`** (**Iced `0.14`**) — Cross-platform GUI (`tiny-skia` CPU renderer; no `wgpu`) supporting offline EDID/DSL/OpenType/`.lnk` analysis across OSes.
-3. **`winctl2rust`** — Unified `clap 4.6` CLI (`cmd`, `audio`, `display`, `desktop`, `export`, `mcp`, `gui`, `catalog`) with `--dry-run` previews and `--allow-mutating --confirm-destructive` mutation gates.
-4. **`winctl2rust-mcp`** — Policy-gated JSON-RPC 2.0 (`2024-11-05`) `stdio` MCP server exposing **40 tools** (**24** read-only + **16** mutating/privileged-mutating under `ReadOnlyOnly` default `-32003` enforcement), evaluating `-32003` policy gates ahead of `-32602` JSON Schema validation, advertising `capabilities.experimental.guapRollback = true`, persisting snapshots via `--rollback-dir <PATH>`, and wiring **14** compensating `guap/rollback` handlers (**2** irreversible actions fail closed) plus **4** mid-flight batch recovery paths.
+1. **`winctl2rust-iced`** (**Iced `0.14`**) — Cross-platform GUI (`tiny-skia` CPU renderer; no `wgpu`) supporting offline EDID/DSL/OpenType/`.lnk` analysis across OSes.
+2. **`winctl2rust`** — Unified `clap 4.6` CLI (`cmd`, `audio`, `display`, `desktop`, `export`, `mcp`, `gui`, `catalog`) with `--dry-run` previews and `--allow-mutating --confirm-destructive` mutation gates.
+3. **`winctl2rust-mcp`** — Policy-gated JSON-RPC 2.0 (`2024-11-05`) `stdio` MCP server exposing **40 tools** (**24** read-only + **16** mutating/privileged-mutating under `ReadOnlyOnly` default `-32003` enforcement), evaluating `-32003` policy gates ahead of `-32602` JSON Schema validation, advertising `capabilities.experimental.guapRollback = true`, persisting snapshots via `--rollback-dir <PATH>`, and wiring **14** compensating `guap/rollback` handlers (**2** irreversible actions fail closed) plus **4** mid-flight batch recovery paths.
 
 ---
 
@@ -45,11 +44,11 @@ Ready-to-submit **WinGet** & **Linux Homebrew** manifests live in [`packaging/`]
 
 ---
 
-## Workspace Architecture (10 Crates, 4 Binaries)
+## Workspace Architecture (9 Crates, 3 Binaries)
 
 ```text
 winctl2rust/
-├── Cargo.toml                  # 10-crate workspace (Edition 2024, MSRV 1.92, Apache-2.0)
+├── Cargo.toml                  # 9-crate workspace (Edition 2024, MSRV 1.92, Apache-2.0)
 ├── deny.toml                   # cargo-deny license & advisory policy
 ├── mcp.json / smithery.yaml    # MCP & Smithery manifests (40 endpoints)
 ├── metadata.json               # Machine-readable manifest of the 40 MCP tools
@@ -63,8 +62,7 @@ winctl2rust/
     ├── winctl2rust-desktop/    # desktop: window props, top-level windows, HWND trees, control export, clipboard, hotkeys, keys, fonts, webcam
     ├── winctl2rust-mcp/        # `#![forbid(unsafe_code)]` Policy-gated MCP JSON-RPC 2.0 stdio server (`winctl2rust-mcp`)
     ├── winctl2rust-cli/        # `#![forbid(unsafe_code)]` Unified CLI (`winctl2rust`)
-    ├── winctl2rust-win32/      # `#![forbid(unsafe_code)]` Native Win32 GUI (`winctl2rust-win32`)
-    └── winctl2rust-iced/       # `#![forbid(unsafe_code)]` Cross-platform Iced 0.14 GUI (`winctl2rust-iced`)
+    └── winctl2rust-iced/       # `#![forbid(unsafe_code)]` Cross-platform Iced 0.14 (`tiny-skia`) GUI (`winctl2rust-iced`)
 ```
 
 ---
@@ -137,9 +135,9 @@ winctl2rust export --all --format json --output .\audit_bundle
 winctl2rust cmd script --script "beep 440 100" --dry-run
 winctl2rust cmd script --script "beep 440 100" --allow-mutating --confirm-destructive
 
-# Launch GUIs or MCP server
-winctl2rust gui              # Native Win32 virtual list GUI (winctl2rust-win32)
-winctl2rust gui --iced       # Cross-platform Iced 0.14 GUI (winctl2rust-iced)
+# Launch Iced GUI or MCP server
+winctl2rust gui              # Cross-platform Iced 0.14 GUI (winctl2rust-iced)
+winctl2rust gui --iced       # Compatibility alias for winctl2rust-iced
 winctl2rust mcp --tools      # Dump JSON Schemas for all 40 MCP endpoints
 winctl2rust-mcp              # Start ReadOnlyOnly JSON-RPC 2.0 stdio server (see mcp.json)
 winctl2rust-mcp --allow-mutating --rollback-dir ./rollbacks  # Persist RollbackSnapshots across restarts
@@ -164,7 +162,7 @@ Browse the full [`winctl2rust` Project Wiki](https://github.com/TitanHold/winctl
 - [Architecture](https://github.com/TitanHold/winctl2rust/wiki/Architecture)
 - [Non-Hooking Automation & 22-Tool Matrix](https://github.com/TitanHold/winctl2rust/wiki/Non-Hooking-Automation-and-22-Tool-Matrix)
 - [CLI Reference](https://github.com/TitanHold/winctl2rust/wiki/CLI-Reference)
-- [Dual-GUI Guide (Win32 & Iced)](https://github.com/TitanHold/winctl2rust/wiki/Dual-GUI-Guide)
+- [GUI Guide (Iced 0.14)](https://github.com/TitanHold/winctl2rust/wiki/Dual-GUI-Guide)
 - [GUI Framework Decision & Comparison](https://github.com/TitanHold/winctl2rust/wiki/GUI-Framework-Decision-and-Comparison)
 - [MCP Server Guide](https://github.com/TitanHold/winctl2rust/wiki/MCP-Server-Guide)
 - [Reports & Forensic Exports](https://github.com/TitanHold/winctl2rust/wiki/Reports-and-Forensic-Exports)

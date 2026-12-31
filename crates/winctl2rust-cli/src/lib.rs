@@ -79,7 +79,7 @@ impl From<CliCategory> for ToolCategory {
     name = "winctl2rust",
     author = "Winctl2Rust Contributors",
     version,
-    about = "100% pure-Rust Windows control, audio, display DDC/CI & EDID, desktop automation, export, dual GUI, and MCP CLI suite (22 non-hooking tools)",
+    about = "100% pure-Rust Windows control, audio, display DDC/CI & EDID, desktop automation, export, Iced GUI, and MCP CLI suite (22 non-hooking tools)",
     long_about = "100% pure-Rust suite of 22 non-hooking Windows control, CoreAudio, display/EDID, and desktop automation utilities.\n\nMutating operations are gated behind --dry-run (preview) or --allow-mutating --confirm-destructive."
 )]
 pub struct Cli {
@@ -189,7 +189,7 @@ pub enum Commands {
     Export(ExportArgs),
     /// Run policy-gated JSON-RPC 2.0 stdio MCP server or print the 40-tool manifest
     Mcp(McpArgs),
-    /// Launch native Win32 (winctl2rust-win32) or cross-platform Iced (winctl2rust-iced) GUI
+    /// Launch the cross-platform Iced 0.14 GUI (winctl2rust-iced)
     Gui(GuiArgs),
     /// List all 22 built-in tools and their capabilities
     Catalog(CatalogArgs),
@@ -650,7 +650,7 @@ pub struct McpArgs {
 
 #[derive(Args, Debug, Default)]
 pub struct GuiArgs {
-    /// Launch the cross-platform Iced 0.14 GUI instead of the native Win32 GUI
+    /// Launch the cross-platform Iced 0.14 GUI (compatibility no-op; Iced is the sole GUI)
     #[arg(long)]
     pub iced: bool,
 }
@@ -1399,14 +1399,11 @@ fn handle_mcp(cli: &Cli, bundle: &ToolBundle, args: &McpArgs) -> Result<()> {
 }
 
 fn handle_gui(args: &GuiArgs) -> Result<()> {
-    let exe_name = if args.iced || !cfg!(windows) {
-        if cfg!(windows) {
-            "winctl2rust-iced.exe"
-        } else {
-            "winctl2rust-iced"
-        }
+    let _ = args.iced;
+    let exe_name = if cfg!(windows) {
+        "winctl2rust-iced.exe"
     } else {
-        "winctl2rust-win32.exe"
+        "winctl2rust-iced"
     };
 
     let candidate = resolve_sibling_binary(exe_name);

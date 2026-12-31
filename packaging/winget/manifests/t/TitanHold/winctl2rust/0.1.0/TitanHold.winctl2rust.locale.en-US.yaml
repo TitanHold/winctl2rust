@@ -11,11 +11,11 @@ PackageUrl: https://guap.ca/winctl2rust/
 License: Apache-2.0
 LicenseUrl: https://github.com/TitanHold/winctl2rust/blob/main/LICENSE
 Copyright: Copyright (c) 2026 TitanHold
-ShortDescription: 100% pure-Rust non-hooking Windows command, CoreAudio, display DDC/CI & EDID, desktop automation, CLI, dual GUI, and MCP suite.
+ShortDescription: 100% pure-Rust non-hooking Windows command, CoreAudio, display DDC/CI & EDID, desktop automation, CLI, Iced GUI, and MCP suite.
 Description: >-
   winctl2rust is a pure-Rust suite providing 22 non-hooking Windows control utilities across command execution
   (script DSL, launch profiles, parent-attributed spawning, Task Scheduler v2), CoreAudio volume/rules, multi-monitor DDC/CI & EDID, and
-  desktop/clipboard/hotkey/font/webcam control, backed by guap-kit, dual WinSafe Win32 + Iced 0.14 GUIs,
+  desktop/clipboard/hotkey/font/webcam control, backed by guap-kit, cross-platform Iced 0.14 (tiny-skia) GUI,
   air-gapped Merkle-verified exports, and a policy-gated JSON-RPC 2.0 stdio MCP server.
 Moniker: winctl2rust
 Tags:
@@ -23,7 +23,6 @@ Tags:
   - automation
   - coreaudio
   - edid
-  - win32
   - rust
   - cli
   - gui

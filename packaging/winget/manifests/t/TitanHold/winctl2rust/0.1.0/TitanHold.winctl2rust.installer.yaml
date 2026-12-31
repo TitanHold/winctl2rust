@@ -7,8 +7,6 @@ NestedInstallerType: portable
 NestedInstallerFiles:
   - RelativeFilePath: winctl2rust.exe
     PortableCommandAlias: winctl2rust
-  - RelativeFilePath: winctl2rust-win32.exe
-    PortableCommandAlias: winctl2rust-win32
   - RelativeFilePath: winctl2rust-iced.exe
     PortableCommandAlias: winctl2rust-iced
   - RelativeFilePath: winctl2rust-mcp.exe
